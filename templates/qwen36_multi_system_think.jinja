@@ -1,0 +1,76 @@
+{%- macro render_content(content) -%}
+    {%- if content is string -%}
+        {{- content -}}
+    {%- elif content is iterable and content is not mapping -%}
+        {%- for item in content -%}
+            {%- if item is mapping and 'text' in item -%}
+                {{- item.text -}}
+            {%- elif item.text is defined -%}
+                {{- item.text -}}
+            {%- elif item is string -%}
+                {{- item -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- elif content is none or content is undefined -%}
+        {{- '' -}}
+    {%- else -%}
+        {{- content|string -}}
+    {%- endif -%}
+{%- endmacro -%}
+
+{%- if not messages -%}
+    {{- raise_exception('No messages provided.') -}}
+{%- endif -%}
+
+{%- set system = namespace(text='') -%}
+{%- for message in messages -%}
+    {%- if message.role == 'system' -%}
+        {%- set content = render_content(message.content)|trim -%}
+        {%- if content -%}
+            {%- if system.text -%}
+                {%- set system.text = system.text + '\n\n' + content -%}
+            {%- else -%}
+                {%- set system.text = content -%}
+            {%- endif -%}
+        {%- endif -%}
+    {%- endif -%}
+{%- endfor -%}
+
+{%- if system.text -%}
+    {{- '<|im_start|>system\n' + system.text + '<|im_end|>\n' -}}
+{%- endif -%}
+
+{%- for message in messages -%}
+    {%- set content = render_content(message.content)|trim -%}
+    {%- if message.role == 'system' -%}
+        {{- '' -}}
+    {%- elif message.role == 'user' -%}
+        {{- '<|im_start|>user\n' + content + '<|im_end|>\n' -}}
+    {%- elif message.role == 'assistant' -%}
+        {%- set reasoning_content = '' -%}
+        {%- if message.reasoning_content is string -%}
+            {%- set reasoning_content = message.reasoning_content|trim -%}
+        {%- elif '</think>' in content -%}
+            {%- set reasoning_content = content.split('</think>')[0].rstrip('\n').split('<think>')[-1].lstrip('\n')|trim -%}
+            {%- set content = content.split('</think>')[-1].lstrip('\n') -%}
+        {%- endif -%}
+        {{- '<|im_start|>assistant\n' -}}
+        {%- if reasoning_content -%}
+            {{- '<think>\n' + reasoning_content + '\n</think>\n\n' -}}
+        {%- endif -%}
+        {{- content + '<|im_end|>\n' -}}
+    {%- elif message.role == 'tool' -%}
+        {{- '<|im_start|>user\n<tool_response>\n' + content + '\n</tool_response><|im_end|>\n' -}}
+    {%- else -%}
+        {{- raise_exception('Unexpected message role.') -}}
+    {%- endif -%}
+{%- endfor -%}
+
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n' -}}
+    {%- if enable_thinking is defined and enable_thinking is false -%}
+        {{- '<think>\n\n</think>\n\n' -}}
+    {%- else -%}
+        {{- '<think>\n' -}}
+    {%- endif -%}
+{%- endif -%}
