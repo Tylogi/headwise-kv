@@ -19,7 +19,10 @@
 #include <algorithm>
 #include <cstddef>
 #include <cinttypes>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <filesystem>
 #include <utility>
@@ -36,6 +39,11 @@
 using json = nlohmann::ordered_json;
 
 constexpr int HTTP_POLLING_SECONDS = 1;
+
+static bool kv_baseline_prefix_reuse_enabled() {
+    const char * value = std::getenv("QWEN35_KV_BASELINE_PREFIX_REUSE");
+    return value && value[0] != '\0' && std::strcmp(value, "0") != 0;
+}
 
 // state diagram: https://github.com/ggml-org/llama.cpp/pull/9283
 enum slot_state {
@@ -108,6 +116,12 @@ struct server_slot {
 
     server_prompt prompt;
 
+    // Set only by an explicit /slots/:id?action=restore operation.  Fixed
+    // physical baselines may consume this marker once to continue from a
+    // validated conversation-prefix snapshot instead of resetting the cache.
+    bool baseline_prefix_restored = false;
+    size_t baseline_prefix_restored_tokens = 0;
+
     void prompt_save(server_prompt_cache & prompt_cache) const {
         GGML_ASSERT(prompt.data.size() == 0);
 
@@ -152,6 +166,8 @@ struct server_slot {
         }
 
         prompt.tokens.clear();
+        baseline_prefix_restored = false;
+        baseline_prefix_restored_tokens = 0;
     }
 
     std::vector<common_adapter_lora_info> lora;
@@ -382,13 +398,13 @@ struct server_slot {
 
         timings.prompt_n            = n_prompt_tokens_processed;
         timings.prompt_ms           = t_prompt_processing;
-        timings.prompt_per_token_ms = t_prompt_processing / n_prompt_tokens_processed;
-        timings.prompt_per_second   = 1e3 / t_prompt_processing * n_prompt_tokens_processed;
+        timings.prompt_per_token_ms = n_prompt_tokens_processed > 0 ? t_prompt_processing / n_prompt_tokens_processed : 0.0;
+        timings.prompt_per_second   = t_prompt_processing > 0.0 ? 1e3 / t_prompt_processing * n_prompt_tokens_processed : 0.0;
 
         timings.predicted_n            = n_decoded;
         timings.predicted_ms           = t_token_generation;
-        timings.predicted_per_token_ms = t_token_generation / n_decoded;
-        timings.predicted_per_second   = 1e3 / t_token_generation * n_decoded;
+        timings.predicted_per_token_ms = n_decoded > 0 ? t_token_generation / n_decoded : 0.0;
+        timings.predicted_per_second   = t_token_generation > 0.0 ? 1e3 / t_token_generation * n_decoded : 0.0;
 
         // Add speculative metrics
         if (n_draft_total > 0) {
@@ -461,11 +477,11 @@ struct server_slot {
     }
 
     void print_timings() const {
-        const double t_prompt        =       t_prompt_processing / n_prompt_tokens_processed;
-        const double n_prompt_second = 1e3 / t_prompt_processing * n_prompt_tokens_processed;
+        const double t_prompt        = n_prompt_tokens_processed > 0 ? t_prompt_processing / n_prompt_tokens_processed : 0.0;
+        const double n_prompt_second = t_prompt_processing > 0.0 ? 1e3 / t_prompt_processing * n_prompt_tokens_processed : 0.0;
 
-        const double t_gen        =       t_token_generation / n_decoded;
-        const double n_gen_second = 1e3 / t_token_generation * n_decoded;
+        const double t_gen        = n_decoded > 0 ? t_token_generation / n_decoded : 0.0;
+        const double n_gen_second = t_token_generation > 0.0 ? 1e3 / t_token_generation * n_decoded : 0.0;
 
         SLT_INF(*this,
                 "\n"
@@ -880,6 +896,68 @@ private:
         }
 
         n_swa = params_base.swa_full ? 0 : llama_model_n_swa(model_tgt);
+
+        if (llama_kv_baseline_enabled()) {
+            if (params_base.n_parallel != 1) {
+                SRV_ERR("Ada-KV/HeadKV baseline mode requires exactly one slot (--parallel 1), got %d\n",
+                        params_base.n_parallel);
+                return false;
+            }
+            // Fixed StreamingLLM/DuoAttention policies allocate their physical
+            // cache before prefill and do not collect a final observation
+            // window in one graph.  The n_batch >= window constraint therefore
+            // applies only to adaptive AdaKV/HeadKV selection.
+            if (!llama_kv_baseline_fixed_policy() &&
+                    llama_n_batch(ctx_tgt) < (uint32_t) llama_kv_baseline_window()) {
+                SRV_ERR("Ada-KV/HeadKV observation window (%d) exceeds batch size (%u)\n",
+                        llama_kv_baseline_window(), llama_n_batch(ctx_tgt));
+                return false;
+            }
+            if (params_base.cache_ram_mib != 0) {
+                SRV_ERR("%s", "Ada-KV/HeadKV baseline mode requires --cache-ram 0\n");
+                return false;
+            }
+            if (params_base.ctx_shift) {
+                SRV_ERR("%s", "Ada-KV/HeadKV baseline mode requires --no-context-shift\n");
+                return false;
+            }
+            if (kv_baseline_prefix_reuse_enabled()) {
+                if (!llama_kv_baseline_fixed_policy()) {
+                    SRV_ERR("%s", "KV baseline prefix reuse supports fixed policies only\n");
+                    return false;
+                }
+                if (ctx_dft) {
+                    SRV_ERR(
+                            "%s",
+                            "KV baseline prefix reuse does not support a speculative/draft context\n");
+                    return false;
+                }
+                if (params_base.slot_save_path.empty()) {
+                    SRV_ERR("%s", "KV baseline prefix reuse requires --slot-save-path\n");
+                    return false;
+                }
+                SRV_INF(
+                        "%s",
+                        "KV baseline conversation-prefix reuse armed: "
+                        "explicit_slot_restore_only=1 fail_closed=1\n");
+            }
+        }
+
+        if (llama_headkv_calibration_enabled()) {
+            if (params_base.n_parallel != 1) {
+                SRV_ERR("HeadKV calibration requires exactly one slot (--parallel 1), got %d\n",
+                        params_base.n_parallel);
+                return false;
+            }
+            if (params_base.cache_ram_mib != 0) {
+                SRV_ERR("%s", "HeadKV calibration requires --cache-ram 0\n");
+                return false;
+            }
+            if (params_base.ctx_shift) {
+                SRV_ERR("%s", "HeadKV calibration requires --no-context-shift\n");
+                return false;
+            }
+        }
 
         // Necessary similarity of prompt for slot selection
         slot_prompt_similarity = params_base.slot_prompt_similarity;
@@ -2078,6 +2156,22 @@ private:
                     std::string filename = task.slot_action.filename;
                     std::string filepath = task.slot_action.filepath;
 
+                    const bool arm_fixed_prefix_reuse =
+                        kv_baseline_prefix_reuse_enabled() &&
+                        llama_kv_baseline_enabled() &&
+                        llama_kv_baseline_fixed_policy();
+                    slot->baseline_prefix_restored = false;
+                    slot->baseline_prefix_restored_tokens = 0;
+                    if (llama_kv_baseline_enabled() &&
+                            llama_kv_baseline_fixed_policy() &&
+                            !llama_kv_baseline_reset(ctx_tgt)) {
+                        slot->prompt.tokens.clear();
+                        send_error(
+                                task,
+                                "Unable to reset fixed baseline before slot restore",
+                                ERROR_TYPE_SERVER);
+                        break;
+                    }
                     llama_tokens tokens;
                     tokens.resize(slot->n_ctx);
                     size_t token_count = 0;
@@ -2087,9 +2181,46 @@ private:
                         send_error(task, "Unable to restore slot, no available space in KV cache or invalid slot save file", ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
+                    if (arm_fixed_prefix_reuse) {
+                        const bool token_count_valid =
+                            token_count > 0 &&
+                            token_count <=
+                                (size_t) std::numeric_limits<uint32_t>::max();
+                        if (!token_count_valid ||
+                                !llama_kv_baseline_validate_restored(
+                                    ctx_tgt,
+                                    slot->id,
+                                    token_count_valid ?
+                                        (uint32_t) token_count : 0)) {
+                            SRV_ERR(
+                                    "KV baseline restored state extent validation failed: "
+                                    "tokens=%zu\n",
+                                    token_count);
+                            slot->prompt.tokens.clear();
+                            if (!llama_kv_baseline_reset(ctx_tgt)) {
+                                SRV_ERR(
+                                        "%s",
+                                        "KV baseline reset failed after invalid restored state\n");
+                            }
+                            send_error(
+                                    task,
+                                    "restored fixed-baseline state extent does not match its token prefix",
+                                    ERROR_TYPE_INVALID_REQUEST);
+                            break;
+                        }
+                        SRV_INF(
+                                "KV baseline restored state extent verified: "
+                                "tokens=%zu pos_max=%d\n",
+                                token_count,
+                                (int) token_count - 1);
+                    }
                     tokens.resize(token_count);
                     slot->prompt.tokens.clear();
                     slot->prompt.tokens.insert(tokens);
+                    if (arm_fixed_prefix_reuse) {
+                        slot->baseline_prefix_restored = true;
+                        slot->baseline_prefix_restored_tokens = token_count;
+                    }
 
                     const int64_t t_end = ggml_time_us();
                     const double t_restore_ms = (t_end - t_start) / 1000.0;
@@ -2403,6 +2534,7 @@ private:
 
         float  alora_scale       = -1.0f;
         size_t alora_disabled_id = 0;
+        server_slot * baseline_final_slot = nullptr;
 
         // next, batch any pending prompts without exceeding n_batch
         if (params_base.cont_batching || batch.n_tokens == 0) {
@@ -2431,6 +2563,70 @@ private:
 
                     // TODO: maybe move branch to outside of this loop in the future
                     if (slot.state == SLOT_STATE_STARTED) {
+                        bool reuse_restored_baseline_prefix = false;
+                        if (llama_kv_baseline_enabled()) {
+                            const bool prefix_reuse_enabled =
+                                kv_baseline_prefix_reuse_enabled();
+                            const bool had_restored_prefix =
+                                slot.baseline_prefix_restored;
+                            const size_t restored_prefix_tokens =
+                                slot.baseline_prefix_restored_tokens;
+                            const int restored_common_prefix =
+                                had_restored_prefix ?
+                                    slot.prompt.tokens.get_common_prefix(input_tokens) : 0;
+                            slot.baseline_prefix_restored = false;
+                            slot.baseline_prefix_restored_tokens = 0;
+
+                            if (had_restored_prefix) {
+                                reuse_restored_baseline_prefix =
+                                    prefix_reuse_enabled &&
+                                    llama_kv_baseline_fixed_policy() &&
+                                    slot.task->params.cache_prompt &&
+                                    restored_prefix_tokens > 0 &&
+                                    restored_prefix_tokens < input_tokens.size() &&
+                                    restored_prefix_tokens ==
+                                        slot.prompt.tokens.size() &&
+                                    restored_common_prefix ==
+                                        (int) restored_prefix_tokens;
+                                if (!reuse_restored_baseline_prefix) {
+                                    SRV_ERR(
+                                            "KV baseline restored prefix validation failed: "
+                                            "enabled=%d fixed=%d cache_prompt=%d "
+                                            "saved=%zu slot=%zu lcp=%d\n",
+                                            prefix_reuse_enabled,
+                                            llama_kv_baseline_fixed_policy(),
+                                            slot.task->params.cache_prompt,
+                                            restored_prefix_tokens,
+                                            slot.prompt.tokens.size(),
+                                            restored_common_prefix);
+                                    send_error(
+                                            slot,
+                                            "restored fixed-baseline prefix validation failed",
+                                            ERROR_TYPE_INVALID_REQUEST);
+                                    slot.release();
+                                    continue;
+                                }
+                            }
+
+                            if (reuse_restored_baseline_prefix) {
+                                SLT_INF(
+                                        slot,
+                                        "KV baseline restored prefix accepted: n_past=%d task_tokens=%d\n",
+                                        restored_common_prefix,
+                                        (int) slot.task->n_tokens());
+                            } else if (!llama_kv_baseline_reset(ctx_tgt)) {
+                                SRV_ERR("%s", "KV baseline request isolation reset failed\n");
+                                send_error(
+                                        slot,
+                                        "KV baseline request isolation reset failed",
+                                        ERROR_TYPE_SERVER);
+                                slot.release();
+                                continue;
+                            }
+                        }
+                        if (llama_headkv_calibration_enabled()) {
+                            llama_headkv_calibration_abort();
+                        }
                         slot.t_start_process_prompt = ggml_time_us();
                         slot.t_start_generation = 0;
 
@@ -2469,6 +2665,19 @@ private:
                         // TODO: support memory-less logits computation
                         if (slot.task->need_logits() && !llama_get_memory(ctx_tgt)) {
                             send_error(slot, "the current context does not logits computation. skipping", ERROR_TYPE_SERVER);
+                            slot.release();
+                            continue;
+                        }
+                        if (llama_kv_baseline_enabled() &&
+                                llama_kv_baseline_fixed_policy() &&
+                                !llama_kv_baseline_prepare_fixed(
+                                    ctx_tgt, slot.id,
+                                    (uint32_t) slot.task->n_tokens())) {
+                            SRV_ERR("%s", "fixed KV baseline could not be prepared before prefill\n");
+                            send_error(
+                                    slot,
+                                    "fixed KV baseline setup failed",
+                                    ERROR_TYPE_SERVER);
                             slot.release();
                             continue;
                         }
@@ -2582,6 +2791,19 @@ private:
                                 }
                             } else {
                                 // if we don't cache the prompt, we have to remove all previous tokens
+                                n_past = 0;
+                            }
+
+                            // Baseline selection must observe the exact final W states of the
+                            // current full prompt. Reusing a prefix can place that boundary inside
+                            // cached state, so adaptive baseline requests always re-evaluate from
+                            // position 0. Fixed policies may reuse only a state that was explicitly
+                            // restored through the slot API and consumed above.
+                            if (llama_kv_baseline_enabled() &&
+                                    !reuse_restored_baseline_prefix) {
+                                n_past = 0;
+                            }
+                            if (llama_headkv_calibration_enabled()) {
                                 n_past = 0;
                             }
 
@@ -2760,6 +2982,11 @@ private:
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
                             n_swa > 0);
 
+                    // The normal checkpoint policy peels off the final four prompt tokens.
+                    // Ada-KV and HeadKV require the complete final W-token observation window
+                    // in one graph, so checkpoint boundaries are disabled for this mode.
+                    do_checkpoint = do_checkpoint && !llama_kv_baseline_enabled();
+
                     bool has_mtmd = false;
 
                     // check if we should process the image
@@ -2795,8 +3022,30 @@ private:
                         has_mtmd = true;
                     }
 
+                    // Keep the final observation window in one dedicated prefill graph so
+                    // adaptive Ada-KV/HeadKV see exactly the last W query states from the
+                    // full prompt. Fixed StreamingLLM/DuoAttention policies have no
+                    // observation pass and retain normal chunked prefill.
+                    int32_t prompt_fill_end = slot.task->n_tokens();
+                    if (llama_kv_baseline_enabled() &&
+                            !llama_kv_baseline_fixed_policy()) {
+                        const int32_t window = llama_kv_baseline_window();
+                        const int32_t remaining = slot.task->n_tokens() - slot.prompt.n_tokens();
+                        if (slot.task->n_tokens() > window && remaining < window) {
+                            SRV_ERR("KV baseline cannot reuse a prompt prefix that leaves only %d of %d observation tokens\n",
+                                    remaining, window);
+                            send_error(slot, "KV baseline prompt reuse overlaps the observation window", ERROR_TYPE_SERVER);
+                            slot.release();
+                            llama_kv_baseline_abort_prompt();
+                            continue;
+                        }
+                        if (remaining > window) {
+                            prompt_fill_end = slot.task->n_tokens() - window;
+                        }
+                    }
+
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.n_tokens < n_batch) {
+                    while (slot.prompt.n_tokens() < prompt_fill_end && batch.n_tokens < n_batch) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -2850,6 +3099,24 @@ private:
 
                     // entire prompt has been processed
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
+                        if (llama_headkv_calibration_enabled() &&
+                                !llama_headkv_calibration_prepare(slot.id, (uint32_t) slot.task->n_tokens())) {
+                            SRV_ERR("%s", "HeadKV calibration request metadata could not be prepared\n");
+                            send_error(slot, "HeadKV calibration setup failed", ERROR_TYPE_SERVER);
+                            slot.release();
+                            continue;
+                        }
+                        if (llama_kv_baseline_enabled() &&
+                                !llama_kv_baseline_fixed_policy()) {
+                            const int32_t window = llama_kv_baseline_window();
+                            if (slot.task->n_tokens() > window && n_tokens_cur != window) {
+                                GGML_ABORT("KV baseline final prompt chunk must contain %d tokens, got %d\n",
+                                        window, (int) n_tokens_cur);
+                            }
+                            llama_kv_baseline_prepare_prompt(slot.id, (uint32_t) slot.task->n_tokens());
+                            baseline_final_slot = &slot;
+                        }
+
                         slot.state = SLOT_STATE_DONE_PROMPT;
 
                         GGML_ASSERT(batch.n_tokens > 0);
@@ -2965,7 +3232,14 @@ private:
 
             metrics.on_decoded(slots);
 
-            if (ret != 0) {
+                if (ret != 0) {
+                    if (llama_headkv_calibration_enabled()) {
+                        llama_headkv_calibration_abort();
+                    }
+                if (baseline_final_slot) {
+                    llama_kv_baseline_abort_prompt();
+                    baseline_final_slot = nullptr;
+                }
                 {
                     std::string err;
 
@@ -3012,6 +3286,28 @@ private:
                 SRV_WRN("failed to find free space in the KV cache, retrying with smaller batch size, i = %d, n_batch = %d, ret = %d\n", i, n_batch, ret);
 
                 continue; // continue loop of n_batch
+            }
+
+            if (baseline_final_slot) {
+                if (!llama_kv_baseline_finish_prompt()) {
+                    SRV_ERR("%s", "Ada-KV/HeadKV prompt selection did not complete\n");
+                    send_error(*baseline_final_slot, "KV baseline selection failed", ERROR_TYPE_SERVER);
+                    baseline_final_slot->release();
+                    baseline_final_slot->prompt_clear(false);
+                    llama_kv_baseline_abort_prompt();
+                    baseline_final_slot = nullptr;
+                    break;
+                }
+                if (!llama_kv_baseline_compact(ctx_tgt)) {
+                    SRV_ERR("%s", "Ada-KV/HeadKV physical KV compaction failed\n");
+                    send_error(*baseline_final_slot, "physical KV compaction failed", ERROR_TYPE_SERVER);
+                    baseline_final_slot->release();
+                    baseline_final_slot->prompt_clear(false);
+                    llama_kv_baseline_abort_prompt();
+                    baseline_final_slot = nullptr;
+                    break;
+                }
+                baseline_final_slot = nullptr;
             }
 
             // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
@@ -3126,6 +3422,24 @@ private:
                     GGML_ASSERT(slot.task->need_sampling());
 
                     // prompt evaluated for next-token prediction
+                    if (!slot.has_budget(params_base)) {
+                        const int64_t t_current = ggml_time_us();
+
+                        slot.t_start_generation   = t_current;
+                        slot.t_prompt_processing = (t_current - slot.t_start_process_prompt) / 1e3;
+                        slot.t_token_generation  = 0.0;
+                        slot.stop                = STOP_TYPE_LIMIT;
+                        slot.has_next_token      = false;
+
+                        slot.print_timings();
+                        send_final_response(slot);
+                        metrics.on_prompt_eval(slot);
+                        metrics.on_prediction(slot);
+                        slot.release();
+
+                        continue;
+                    }
+
                     slot.state = SLOT_STATE_GENERATING;
 
                     if (slot.can_speculate()) {

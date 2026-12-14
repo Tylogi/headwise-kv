@@ -550,6 +550,34 @@ extern "C" {
     LLAMA_API           llama_memory_t   llama_get_memory  (const struct llama_context * ctx);
     LLAMA_API  enum llama_pooling_type   llama_pooling_type(const struct llama_context * ctx); // TODO: rename to llama_get_pooling_type
 
+    // Experimental Qwen3.5/3.6 KV-compression baseline controls. These are no-ops
+    // unless QWEN35_KV_BASELINE is set to adakv or headkv.
+    LLAMA_API bool     llama_kv_baseline_enabled(void);
+    LLAMA_API bool     llama_kv_baseline_fixed_policy(void);
+    LLAMA_API int32_t  llama_kv_baseline_window(void);
+    LLAMA_API void     llama_kv_baseline_prepare_prompt(llama_seq_id seq_id, uint32_t prompt_tokens);
+    LLAMA_API bool     llama_kv_baseline_prepare_fixed(
+            struct llama_context * ctx,
+            llama_seq_id seq_id,
+            uint32_t prompt_tokens);
+    // Validate that every fixed-policy attention-head cache, plus recurrent
+    // state for hybrid models, represents exactly the supplied saved prefix.
+    LLAMA_API bool     llama_kv_baseline_validate_restored(
+            struct llama_context * ctx,
+            llama_seq_id seq_id,
+            uint32_t prefix_tokens);
+    LLAMA_API bool     llama_kv_baseline_finish_prompt(void);
+    LLAMA_API bool     llama_kv_baseline_compact(struct llama_context * ctx);
+    LLAMA_API bool     llama_kv_baseline_reset(struct llama_context * ctx);
+    LLAMA_API void     llama_kv_baseline_abort_prompt(void);
+
+    // HeadKV R2 calibration captures per-generated-token top-k attention mass
+    // from full-KV inference. The request metadata is read from the control file
+    // named by QWEN35_HEADKV_CALIBRATION_CONTROL.
+    LLAMA_API bool     llama_headkv_calibration_enabled(void);
+    LLAMA_API bool     llama_headkv_calibration_prepare(llama_seq_id seq_id, uint32_t prompt_tokens);
+    LLAMA_API void     llama_headkv_calibration_abort(void);
+
     LLAMA_API const struct llama_vocab * llama_model_get_vocab(const struct llama_model * model);
     LLAMA_API enum llama_rope_type       llama_model_rope_type(const struct llama_model * model);
 

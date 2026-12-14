@@ -10,6 +10,34 @@ static constexpr __device__ int ggml_cuda_fattn_vec_get_nthreads_device() {
     return 128;
 }
 
+static __device__ __forceinline__ bool fattn_vec_bitset_keep(
+        const uint32_t * const __restrict__ descriptor,
+        const int bitset_words,
+        const int query_count,
+        const bool query_specific,
+        const int key_slot,
+        const int query_index) {
+    const uint32_t * query_bits = descriptor +
+        (query_specific ? query_index*bitset_words : 0);
+    const uint32_t * query_slots = descriptor +
+        (query_specific ? query_count*bitset_words : bitset_words);
+    bool keep = (query_bits[key_slot >> 5] & (1u << (key_slot & 31))) != 0;
+    for (int jq = 0; !keep && jq <= query_index; ++jq) {
+        keep = key_slot == (int) query_slots[jq];
+    }
+    return keep;
+}
+
+static __device__ __forceinline__ bool fattn_vec_position_keep(
+        const int32_t * const __restrict__ positions,
+        const int key_slot,
+        const int query_slot,
+        const int window) {
+    const int32_t key_pos   = positions[key_slot];
+    const int32_t query_pos = positions[query_slot];
+    return key_pos >= 0 && key_pos <= query_pos && query_pos - key_pos < window;
+}
+
 // Currently llvm with the amdgcn target does not support unrolling loops
 // that contain a break that can not be resolved at compile time.
 #ifdef __clang__
@@ -101,8 +129,22 @@ static __global__ void flash_attn_ext_vec(
     K += nb13*sequence + nb12*(head / gqa_ratio);
     V += nb23*sequence + nb22*(head / gqa_ratio);
 
-    const half * maskh  = (const half  *) (mask + nb33*(sequence % ne33) + nb31*ic0);
-    const int stride_mask = nb31 / sizeof(half);
+    const bool query_bitset_mask = fattn_mask_is_query_bitset_stride(ne31);
+    const bool bitset_mask = fattn_mask_is_bitset_stride(ne31);
+    const bool position_mask = ne31 < 0 && !bitset_mask;
+    const bool compact_mask = bitset_mask || position_mask;
+    const int bitset_words = !bitset_mask ? 0 :
+        -ne31 - (query_bitset_mask ?
+            FATTN_MASK_QUERY_BITSET_STRIDE_BASE : FATTN_MASK_BITSET_STRIDE_BASE);
+    const int mask_head = ne32 == ne02 ? head : head / gqa_ratio;
+    const uint32_t * mask_bits = bitset_mask ?
+        (const uint32_t *) (mask + nb33*(sequence % ne33) + nb32*mask_head) : nullptr;
+    const int32_t * mask_positions = position_mask ?
+        (const int32_t *) (mask + nb33*(sequence % ne33) + nb32*(head / gqa_ratio)) : nullptr;
+    const int position_window = position_mask ? -ne31 : 0;
+    const half * maskh = compact_mask ? nullptr :
+        (const half *) (mask + nb33*(sequence % ne33) + nb31*ic0);
+    const int stride_mask = compact_mask ? 0 : nb31 / sizeof(half);
 
     const float slope = get_alibi_slope(max_bias, head, n_head_log2, m0, m1);
 
@@ -259,15 +301,29 @@ static __global__ void flash_attn_ext_vec(
 
 #pragma unroll
             for (int j = 0; j < ncols; ++j) {
-                float sum = vec_dot_KQ(K + i_KQ*nb11, Q_reg[j], Q_i32[j], Q_ds[j]);
-                sum = warp_reduce_sum<nthreads_KQ>(sum);
+                const bool query_in_bounds = ncols == 1 || ic0 + j < int(ne01.z);
+                const bool keep = !compact_mask || (query_in_bounds && (
+                    bitset_mask ? fattn_vec_bitset_keep(
+                        mask_bits, bitset_words, ne01.z, query_bitset_mask,
+                        k_VKQ_0 + i_KQ, ic0 + j) :
+                    fattn_vec_position_keep(
+                        mask_positions, k_VKQ_0 + i_KQ, ne11 + ic0 + j, position_window)));
+                float sum = -INFINITY;
+                if (query_in_bounds) {
+                    sum = vec_dot_KQ(K + i_KQ*nb11, Q_reg[j], Q_i32[j], Q_ds[j]);
+                    sum = warp_reduce_sum<nthreads_KQ>(sum);
 
-                if (use_logit_softcap) {
-                    sum = logit_softcap*tanhf(sum);
-                }
+                    if (!keep) {
+                        sum = -INFINITY;
+                    } else {
+                        if (use_logit_softcap) {
+                            sum = logit_softcap*tanhf(sum);
+                        }
 
-                if (mask && (ncols == 1 || ic0 + j < int(ne01.z))) {
-                    sum += slope*fattn_mask_get_f32(maskh, stride_mask, ne11, j, k_VKQ_0 + i_KQ);
+                        if (!compact_mask && mask) {
+                            sum += slope*fattn_mask_get_f32(maskh, stride_mask, ne11, j, k_VKQ_0 + i_KQ);
+                        }
+                    }
                 }
 
                 KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
@@ -313,6 +369,26 @@ static __global__ void flash_attn_ext_vec(
 #pragma unroll
         for (int k0 = 0; k0 < WARP_SIZE; k0 += V_cols_per_iter) {
             const int k = threadIdx.y*WARP_SIZE + k0 + (nthreads_V == WARP_SIZE ? 0 : threadIdx.x / nthreads_V);
+
+            bool any_keep = !compact_mask;
+            if (compact_mask) {
+#pragma unroll
+                for (int j = 0; j < ncols; ++j) {
+                    const bool query_in_bounds = ncols == 1 || ic0 + j < int(ne01.z);
+                    const bool keep = query_in_bounds && (
+                        bitset_mask ? fattn_vec_bitset_keep(
+                            mask_bits, bitset_words, ne01.z, query_bitset_mask,
+                            k_VKQ_0 + k, ic0 + j) :
+                        fattn_vec_position_keep(
+                            mask_positions, k_VKQ_0 + k, ne11 + ic0 + j, position_window));
+                    if (keep) {
+                        any_keep = true;
+                    }
+                }
+            }
+            if (!any_keep) {
+                continue;
+            }
 
 #ifdef V_DOT2_F32_F16_AVAILABLE
             half2 KQ_k[ncols];

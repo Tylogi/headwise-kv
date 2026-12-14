@@ -299,17 +299,21 @@ ggml_tensor * llama_model_gemma4::graph::build_full_attn_per_kv_window(
 
     const int64_t n_rep = n_head_l/n_head_kv_l;
     ggml_tensor * attn = nullptr;
-    for (int64_t kvh = 0; kvh < n_head_kv_l; ++kvh) {
+    for (int64_t kvh = 0; kvh < n_head_kv_l;) {
         const uint32_t window = windows[kvh];
         const llama_kv_cache_context * mctx_cur = nullptr;
         ggml_tensor * kq_mask = nullptr;
         size_t head_cache_idx = 0;
+        int64_t kvh_count = 1;
 
         const bool use_head_cache = headwise_cache;
         if (use_head_cache) {
-            const int idx = mctx_iswa->find_head_cache(window, (uint32_t) kvh);
+            const int idx = mctx_iswa->find_head_cache(il, window, (uint32_t) kvh);
             GGML_ASSERT(idx >= 0);
             head_cache_idx = (size_t) idx;
+            GGML_ASSERT(mctx_iswa->get_head_cache_kvh(head_cache_idx) == (uint32_t) kvh);
+            kvh_count = mctx_iswa->get_head_cache_kvh_count(head_cache_idx);
+            GGML_ASSERT(kvh + kvh_count <= n_head_kv_l);
             mctx_cur = mctx_iswa->get_head_cache(head_cache_idx);
             kq_mask = inp->get_kq_mask_head(head_cache_idx);
         } else if (window == 0) {
@@ -327,7 +331,7 @@ ggml_tensor * llama_model_gemma4::graph::build_full_attn_per_kv_window(
         }
 
         ggml_tensor * q_h = ggml_view_3d(ctx0, q_cur,
-                n_embd_head, n_rep, n_tokens,
+                n_embd_head, n_rep*kvh_count, n_tokens,
                 q_cur->nb[1], q_cur->nb[2],
                 kvh*n_rep*q_cur->nb[1]);
 
@@ -335,11 +339,11 @@ ggml_tensor * llama_model_gemma4::graph::build_full_attn_per_kv_window(
         ggml_tensor * v_h = nullptr;
         if (use_head_cache) {
             ggml_tensor * k_cur_h = ggml_view_3d(ctx0, k_cur,
-                    n_embd_head, 1, n_tokens,
+                    n_embd_head, kvh_count, n_tokens,
                     k_cur->nb[1], k_cur->nb[2],
                     kvh*k_cur->nb[1]);
             ggml_tensor * v_cur_h = ggml_view_3d(ctx0, v_cur,
-                    n_embd_head, 1, n_tokens,
+                    n_embd_head, kvh_count, n_tokens,
                     v_cur->nb[1], v_cur->nb[2],
                     kvh*v_cur->nb[1]);
             ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur_h, inp->get_k_idxs_head(head_cache_idx), il));
@@ -359,12 +363,18 @@ ggml_tensor * llama_model_gemma4::graph::build_full_attn_per_kv_window(
                     kvh*v_cache->nb[1]);
         }
 
-        ggml_tensor * attn_h = build_attn_mha(q_h, k_h, v_h, nullptr, kq_mask, nullptr, nullptr, kq_scale, il);
+        ggml_tensor * attn_h = build_attn_mha(q_h, k_h, v_h, nullptr, kq_mask, nullptr, nullptr, kq_scale, il, window);
         cb(attn_h, "attn_pregate_full_per_kv", il);
         attn = attn ? ggml_concat(ctx0, attn, attn_h, 0) : attn_h;
+        kvh += kvh_count;
     }
 
-    cb(attn, "kqv_out", il);
+    // Trace the concatenated pre-output-projection attention tensor. Naming
+    // only each KV/group tensor is insufficient when there is one group because
+    // `attn` aliases `attn_h` and a later cb() overwrites its name. The
+    // aggregate preserves canonical Q-head order and is the exact tensor
+    // consumed by the output projection.
+    cb(attn, "attn_pregate_full", il);
     return build_lora_mm(wo, attn, wo_s);
 }
 
@@ -461,7 +471,7 @@ ggml_tensor * llama_model_gemma4::graph::build_full_attn_calib_per_kv_window(
                     v_cache->ne[0], 1, v_cache->ne[2], v_cache->ne[3],
                     v_cache->nb[1], v_cache->nb[2], v_cache->nb[3],
                     kvh*v_cache->nb[1]);
-            ggml_tensor * win_h = build_attn_mha(q_h, k_h, v_h, nullptr, kq_mask, nullptr, nullptr, kq_scale, il);
+            ggml_tensor * win_h = build_attn_mha(q_h, k_h, v_h, nullptr, kq_mask, nullptr, nullptr, kq_scale, il, window);
             std::string win_name = "attn_pregate_w" + std::to_string(window) + "_kv" + std::to_string(kvh);
             cb(win_h, win_name.c_str(), il);
         }

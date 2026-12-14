@@ -2,6 +2,7 @@
 
 #include "llama-kv-cache.h"
 
+#include <string>
 #include <vector>
 
 static constexpr uint32_t LLAMA_ISWA_HEAD_MEMORY_PROBE_WINDOW = UINT32_MAX;
@@ -76,28 +77,53 @@ public:
     size_t get_head_cache_count() const;
     llama_kv_cache * get_head_cache(size_t i) const;
     int find_head_cache(uint32_t window, uint32_t kvh) const;
+    int find_head_cache(int32_t il, uint32_t window, uint32_t kvh) const;
     int find_head_memory_cache(uint32_t window, uint32_t kvh, int32_t il = -1) const;
     int find_head_selector_cache(uint32_t window, uint32_t kvh, int32_t il) const;
     uint32_t get_head_cache_window(size_t i) const;
     uint32_t get_head_cache_kvh(size_t i) const;
+    uint32_t get_head_cache_kvh_count(size_t i) const;
     int32_t get_head_cache_layer(size_t i) const;
     bool is_head_memory_cache(size_t i) const;
     bool is_head_selector_cache(size_t i) const;
+    bool is_baseline_physical_cache(size_t i) const;
     bool get_headwise() const { return headwise; }
+    bool get_baseline_physical() const { return baseline_physical; }
+    bool compact_kv_baseline(std::string & error);
+    bool prepare_fixed_kv_baseline(llama_seq_id seq_id, std::string & error);
+    bool validate_fixed_kv_baseline_restore(
+            llama_seq_id seq_id,
+            uint32_t prefix_tokens,
+            std::string & error) const;
+    bool reset_kv_baseline(std::string & error);
 
 private:
+    const llama_model & model;
     const llama_hparams & hparams;
 
+    const ggml_type type_k_cfg;
+    const ggml_type type_v_cfg;
+    const bool v_trans_cfg;
+    const bool offload_cfg;
     const bool unified;
+    const uint32_t kv_size_cfg;
+    const uint32_t n_seq_max_cfg;
+    const uint32_t n_pad_cfg;
+    const layer_reuse_cb reuse_cfg;
+    std::vector<int32_t> base_layer_ids_cfg;
     bool headwise = false;
+    bool baseline_physical = false;
+    bool fixed_baseline_layout = false;
 
     struct head_cache_entry {
         uint32_t window;
         uint32_t kvh;
+        uint32_t kvh_count = 1;
         int32_t layer = -1;
         bool memory_probe = false;
         bool selector_q = false;
         std::unique_ptr<llama_kv_cache> kv;
+        bool baseline_physical = false;
     };
 
     std::unique_ptr<llama_kv_cache> kv_base;
@@ -155,13 +181,16 @@ public:
     size_t get_head_cache_count() const;
     const llama_kv_cache_context * get_head_cache(size_t i) const;
     int find_head_cache(uint32_t window, uint32_t kvh) const;
+    int find_head_cache(int32_t il, uint32_t window, uint32_t kvh) const;
     int find_head_memory_cache(uint32_t window, uint32_t kvh, int32_t il = -1) const;
     int find_head_selector_cache(uint32_t window, uint32_t kvh, int32_t il) const;
     uint32_t get_head_cache_window(size_t i) const;
     uint32_t get_head_cache_kvh(size_t i) const;
+    uint32_t get_head_cache_kvh_count(size_t i) const;
     int32_t get_head_cache_layer(size_t i) const;
     bool is_head_memory_cache(size_t i) const;
     bool is_head_selector_cache(size_t i) const;
+    bool is_baseline_physical_cache(size_t i) const;
 
 private:
     const llama_kv_cache_iswa * kv_owner = nullptr;

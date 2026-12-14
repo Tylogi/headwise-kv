@@ -7,6 +7,7 @@
 #include "llama-memory-recurrent.h"
 
 #include <memory>
+#include <string>
 #include <vector>
 
 //
@@ -82,6 +83,13 @@ public:
 
     llama_kv_cache_iswa * get_mem_attn() const;
     llama_memory_recurrent * get_mem_recr() const;
+    bool compact_kv_baseline(std::string & error);
+    bool prepare_fixed_kv_baseline(llama_seq_id seq_id, std::string & error);
+    bool validate_fixed_kv_baseline_restore(
+            llama_seq_id seq_id,
+            uint32_t prefix_tokens,
+            std::string & error) const;
+    bool reset_kv_baseline(std::string & error);
 
 private:
     const llama_hparams & hparams;

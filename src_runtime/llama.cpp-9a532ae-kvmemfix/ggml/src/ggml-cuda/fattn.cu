@@ -348,6 +348,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     const ggml_tensor * K     = dst->src[1];
     const ggml_tensor * V     = dst->src[2];
     const ggml_tensor * mask  = dst->src[3];
+    const bool windowed_mask = mask && mask->type == GGML_TYPE_I32;
+    const int32_t attn_window = windowed_mask ? ggml_get_op_params_i32(dst, 4) : 0;
+    const bool bitset_mask = windowed_mask && (attn_window & FATTN_MASK_BITSET_WINDOW_FLAG) != 0;
 
     const int gqa_ratio = Q->ne[2] / K->ne[2];
     GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
@@ -445,13 +448,27 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             return BEST_FATTN_KERNEL_NONE;
     }
 
-    if (mask && mask->ne[2] != 1) {
+    if (mask && mask->ne[2] != 1 && mask->ne[2] != K->ne[2] && mask->ne[2] != Q->ne[2]) {
         return BEST_FATTN_KERNEL_NONE;
     }
 
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:
     // 192 satisfies % 64 == 0 but has no vec instance (DKQ != DV); force it onto the MMA path.
     const bool can_use_vector_kernel = Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
+
+    if (windowed_mask) {
+        const int32_t window = attn_window &
+            ~(FATTN_MASK_BITSET_WINDOW_FLAG | FATTN_MASK_QUERY_BITSET_WINDOW_FLAG);
+        if (window <= 0 || K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16 || !turing_mma_available(cc)) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        const bool compact_mask_geometry = bitset_mask ?
+            (mask->ne[2] == Q->ne[2] || mask->ne[2] == K->ne[2]) : mask->ne[2] == K->ne[2];
+        if (compact_mask_geometry && can_use_vector_kernel && Q->ne[1] <= 4) {
+            return BEST_FATTN_KERNEL_VEC;
+        }
+        return BEST_FATTN_KERNEL_MMA_F16;
+    }
 
     // If Turing tensor cores are available, use them:
     if (turing_mma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {

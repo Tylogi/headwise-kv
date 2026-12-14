@@ -1,0 +1,11 @@
+WikiText-103 calibration excerpt
+
+Source: WikiText-103 raw-v1 training split by Stephen Merity, Caiming Xiong,
+James Bradbury, and Richard Socher.
+Source URL: https://blog.einstein.ai/the-wikitext-long-term-dependency-language-modeling-dataset/
+License: Creative Commons Attribution-ShareAlike 3.0 (CC BY-SA 3.0)
+License URL: https://creativecommons.org/licenses/by-sa/3.0/
+
+Changes: a contiguous prefix was extracted for calibration and the file was
+renamed. The text itself was not edited. This excerpt is used only for model
+calibration.

@@ -1,0 +1,93 @@
+{
+  "context_size": 131072,
+  "method": "duoattention",
+  "model_id": "Qwen3.5-9B",
+  "n_kv_heads": 4,
+  "n_layers": 32,
+  "n_query_heads": 16,
+  "recent_size": 16861,
+  "retrieval_heads": {
+    "11": [
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15
+    ],
+    "15": [
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15
+    ],
+    "19": [
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15
+    ],
+    "23": [
+      4,
+      5,
+      6,
+      7,
+      12,
+      13,
+      14,
+      15
+    ],
+    "27": [
+      0,
+      1,
+      2,
+      3,
+      8,
+      9,
+      10,
+      11
+    ],
+    "3": [
+      12,
+      13,
+      14,
+      15
+    ],
+    "31": [],
+    "7": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ]
+  },
+  "schema_version": 1,
+  "sink_size": 4,
+  "source": {
+    "type": "headwisekv-binary-projection",
+    "artifact": "systems.env",
+    "sha256": "bbcad74ca9b4de7b568470dc8bc0d538956855888f9eb3ade2644cd9383eb69c"
+  }
+}

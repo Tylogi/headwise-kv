@@ -227,6 +227,47 @@ llama_memory_recurrent * llama_memory_hybrid_iswa::get_mem_recr() const {
     return mem_recr.get();
 }
 
+bool llama_memory_hybrid_iswa::compact_kv_baseline(std::string & error) {
+    return mem_attn->compact_kv_baseline(error);
+}
+
+bool llama_memory_hybrid_iswa::prepare_fixed_kv_baseline(
+        llama_seq_id seq_id,
+        std::string & error) {
+    return mem_attn->prepare_fixed_kv_baseline(seq_id, error);
+}
+
+bool llama_memory_hybrid_iswa::validate_fixed_kv_baseline_restore(
+        llama_seq_id seq_id,
+        uint32_t prefix_tokens,
+        std::string & error) const {
+    if (seq_id < 0 || prefix_tokens == 0) {
+        error = "restored hybrid prefix has an invalid sequence or token count";
+        return false;
+    }
+    const llama_pos expected_tail = (llama_pos) prefix_tokens - 1;
+    const llama_pos recurrent_min = mem_recr->seq_pos_min(seq_id);
+    const llama_pos recurrent_max = mem_recr->seq_pos_max(seq_id);
+    if (recurrent_min != expected_tail || recurrent_max != expected_tail) {
+        error =
+            "restored recurrent state tail mismatch: expected=" +
+            std::to_string(expected_tail) +
+            " min=" + std::to_string(recurrent_min) +
+            " max=" + std::to_string(recurrent_max);
+        return false;
+    }
+    return mem_attn->validate_fixed_kv_baseline_restore(
+        seq_id, prefix_tokens, error);
+}
+
+bool llama_memory_hybrid_iswa::reset_kv_baseline(std::string & error) {
+    if (!mem_attn->reset_kv_baseline(error)) {
+        return false;
+    }
+    mem_recr->clear(true);
+    return true;
+}
+
 //
 // llama_memory_hybrid_iswa_context
 //

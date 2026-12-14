@@ -7,6 +7,7 @@
 #include "llama.h"
 
 #include <unordered_map>
+#include <string>
 #include <vector>
 
 struct llama_cparams;
@@ -14,6 +15,17 @@ struct llama_hparams;
 struct llama_model;
 struct llama_context;
 struct ggml_tensor;
+
+struct llama_kv_compact_head_snapshot {
+    int32_t il = -1;
+    uint32_t kv_head = 0;
+    std::vector<llama_pos> positions;
+    std::vector<uint8_t> k_bytes;
+    std::vector<uint8_t> v_bytes;
+    size_t k_row_bytes = 0;
+    size_t v_row_bytes = 0;
+    uint64_t content_hash = 0;
+};
 
 LLAMA_API bool qwen35_kv_mem_runtime_enabled();
 LLAMA_API bool qwen35_kv_mem_score_graph_enabled();
@@ -174,6 +186,33 @@ public:
 
     ggml_type type_k() const;
     ggml_type type_v() const;
+    bool get_v_trans() const { return v_trans; }
+    size_t get_allocated_bytes() const { return total_size(); }
+    std::vector<int32_t> get_layer_ids() const;
+
+    // One-shot post-prefill migration support for physical AdaKV/HeadKV caches.
+    // Export downloads each source layer once and gathers exact per-native-head rows.
+    bool export_compact_layer_heads(
+            llama_seq_id seq_id,
+            int32_t il,
+            const std::vector<std::vector<llama_pos>> & positions_by_head,
+            std::vector<llama_kv_compact_head_snapshot> & snapshots,
+            std::string & error) const;
+    bool import_compact_head(
+            llama_seq_id seq_id,
+            const llama_kv_compact_head_snapshot & snapshot,
+            std::string & error);
+    bool init_fixed_baseline_head(
+            llama_seq_id seq_id,
+            int32_t il,
+            uint32_t kv_head,
+            std::string & error);
+    bool validate_fixed_baseline_head_restore(
+            llama_seq_id seq_id,
+            int32_t il,
+            uint32_t kv_head,
+            uint32_t prefix_tokens,
+            std::string & error) const;
 
     //
     // graph_build API
@@ -227,10 +266,20 @@ public:
 
     void set_input_kq_mask       (ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_kq_mask_window(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, uint32_t n_swa_override) const;
+    void set_input_kq_mask_window_positions(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t n_kv) const;
     void set_input_kq_mask_window_memory(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, uint32_t n_swa_override, uint32_t mem_chunk, uint32_t mem_topk) const;
     void set_input_kq_mask_window_memory_layer(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, int32_t il, uint32_t n_swa_override, uint32_t mem_chunk, uint32_t mem_topk) const;
     void set_input_kq_mask_combined_memory_local(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, int64_t n_kv_mem, uint32_t mem_chunk, uint32_t mem_topk, int32_t il, uint32_t kvh) const;
     void set_input_kq_mask_per_head_windows(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, const std::vector<uint32_t> & q_head_windows) const;
+    void set_input_kq_mask_baseline(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, int32_t il) const;
+    void set_input_kq_mask_baseline_positions(ggml_tensor * dst, const llama_ubatch * ubatch, int32_t il, uint32_t n_kv) const;
+    void set_input_kq_mask_baseline_bitset(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo, int32_t il) const;
+    void set_input_kq_mask_baseline_physical_bitset(
+            ggml_tensor * dst,
+            const llama_ubatch * ubatch,
+            const slot_info & sinfo,
+            int32_t il,
+            uint32_t q_head_offset) const;
     void set_input_pos_bucket    (ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
     void set_input_k_rot(ggml_tensor * dst) const;
@@ -239,6 +288,8 @@ public:
 private:
     const llama_model & model;
     const llama_hparams & hparams;
+    const ggml_type type_k_cfg;
+    const ggml_type type_v_cfg;
 
     const uint32_t kv_head_offset = 0;
     const uint32_t kv_head_count  = 0;
@@ -295,6 +346,30 @@ private:
 
     std::vector<llama_kv_cells> v_cells;
 
+    mutable std::vector<llama_pos> baseline_slot_positions_scratch;
+
+    // Persistent occupancy / query-head membership descriptors for one-shot
+    // physical AdaKV / HeadKV caches. Prompt membership is materialized once
+    // during import; decode only updates the slots written by the current
+    // ubatch.
+    bool baseline_physical_mask_ready = false;
+    llama_seq_id baseline_physical_mask_seq_id = -1;
+    uint32_t baseline_physical_mask_heads = 0;
+    uint32_t baseline_physical_mask_words = 0;
+    std::vector<uint32_t> baseline_physical_mask_bits;
+    std::vector<uint8_t> baseline_physical_mask_head_full;
+    std::vector<llama_pos> baseline_physical_mask_slot_positions;
+    std::unordered_map<llama_pos, uint32_t> baseline_physical_mask_position_slots;
+    std::vector<uint32_t> baseline_physical_query_mask_bits;
+    std::vector<llama_pos> baseline_physical_query_positions;
+    uint32_t baseline_physical_sink_size = 0;
+    uint32_t baseline_physical_recent_size = 0;
+    bool baseline_physical_pin_all = false;
+    mutable uint64_t baseline_physical_mask_trace_calls = 0;
+    // prepare() speculatively applies all planned ubatches and then restores
+    // the KV cells. Keep the physical mask unchanged during that dry run.
+    bool baseline_physical_mask_mutation_suspended = false;
+
     // maps from a sequence id to a stream id
     std::vector<uint32_t> seq_to_stream;
 
@@ -305,6 +380,10 @@ private:
 
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;
+
+    void baseline_physical_mask_set_slot(uint32_t slot, bool keep);
+    void baseline_physical_mask_remove_slot(uint32_t slot);
+    void baseline_physical_mask_insert_slot(uint32_t slot, llama_pos pos);
 
     size_t total_size() const;
 
@@ -382,6 +461,7 @@ public:
     //
 
     uint32_t get_n_kv() const;
+    uint32_t get_size() const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;
@@ -417,10 +497,19 @@ public:
     void set_input_k_shift   (ggml_tensor * dst) const;
     void set_input_kq_mask       (ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_kq_mask_window(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, uint32_t n_swa_override) const;
+    void set_input_kq_mask_window_positions(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_kq_mask_window_memory(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, uint32_t n_swa_override, uint32_t mem_chunk, uint32_t mem_topk) const;
     void set_input_kq_mask_window_memory_layer(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, int32_t il, uint32_t n_swa_override, uint32_t mem_chunk, uint32_t mem_topk) const;
     void set_input_kq_mask_combined_memory_local(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, int64_t n_kv_mem, uint32_t mem_chunk, uint32_t mem_topk, int32_t il, uint32_t kvh) const;
     void set_input_kq_mask_per_head_windows(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, const std::vector<uint32_t> & q_head_windows) const;
+    void set_input_kq_mask_baseline(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, int32_t il) const;
+    void set_input_kq_mask_baseline_positions(ggml_tensor * dst, const llama_ubatch * ubatch, int32_t il) const;
+    void set_input_kq_mask_baseline_bitset(ggml_tensor * dst, const llama_ubatch * ubatch, int32_t il) const;
+    void set_input_kq_mask_baseline_physical_bitset(
+            ggml_tensor * dst,
+            const llama_ubatch * ubatch,
+            int32_t il,
+            uint32_t q_head_offset) const;
     void set_input_pos_bucket    (ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
     void set_input_k_rot(ggml_tensor * dst) const;

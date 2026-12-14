@@ -1,0 +1,13 @@
+[project]
+name = "headwisekv-experiments"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.26"]
+
+[dependency-groups]
+dev = ["pytest>=8", "pyyaml>=5.1", "requests>=2.25", "tqdm>=4.27"]
+plots = ["matplotlib>=3.8"]
+
+[tool.pytest.ini_options]
+pythonpath = [".", "calibration", "quality"]
+testpaths = ["tests"]

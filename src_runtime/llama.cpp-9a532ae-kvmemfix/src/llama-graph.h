@@ -305,6 +305,9 @@ public:
     ggml_tensor * get_kq_mask() const { return self_kq_mask_cnv; }
     ggml_tensor * get_kq_mask_window(size_t i) const { return self_kq_mask_window_cnv.at(i); }
     ggml_tensor * get_kq_mask_per_q_head() const { return self_kq_mask_per_q_head_cnv; }
+    ggml_tensor * get_kq_mask_baseline_layer(int32_t il) const {
+        return il >= 0 && (size_t) il < self_kq_mask_baseline_layer_cnv.size() ? self_kq_mask_baseline_layer_cnv[(size_t) il] : nullptr;
+    }
 
     ggml_tensor * self_k_idxs = nullptr; // I64 [n_batch]
     ggml_tensor * self_v_idxs = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
@@ -317,6 +320,8 @@ public:
     std::vector<uint32_t> self_kq_mask_per_q_head_windows;
     ggml_tensor * self_kq_mask_per_q_head     = nullptr;
     ggml_tensor * self_kq_mask_per_q_head_cnv = nullptr;
+    std::vector<ggml_tensor *> self_kq_mask_baseline_layer;
+    std::vector<ggml_tensor *> self_kq_mask_baseline_layer_cnv;
 
     // note: assumes v_rot^2 == I
     ggml_tensor * self_k_rot = nullptr;
@@ -401,6 +406,9 @@ public:
     ggml_tensor * get_kq_mask_head_mem(size_t i) const { return i < self_kq_mask_head_mem_cnv.size() ? self_kq_mask_head_mem_cnv[i] : nullptr; }
     ggml_tensor * get_kq_mask_head_mem_local(size_t i) const { return i < self_kq_mask_head_mem_local_cnv.size() ? self_kq_mask_head_mem_local_cnv[i] : nullptr; }
     ggml_tensor * get_kq_mask_head_layer(int32_t il, size_t i) const;
+    ggml_tensor * get_kq_mask_baseline_layer(int32_t il) const {
+        return il >= 0 && (size_t) il < self_kq_mask_baseline_layer_cnv.size() ? self_kq_mask_baseline_layer_cnv[(size_t) il] : nullptr;
+    }
 
     ggml_tensor * self_k_idxs     = nullptr; // I64 [n_batch]
     ggml_tensor * self_v_idxs     = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
@@ -433,6 +441,8 @@ public:
     std::vector<ggml_tensor *> self_kq_mask_head_layer;
     std::vector<ggml_tensor *> self_kq_mask_head_layer_cnv;
     size_t self_kq_mask_head_layer_stride = 0;
+    std::vector<ggml_tensor *> self_kq_mask_baseline_layer;
+    std::vector<ggml_tensor *> self_kq_mask_baseline_layer_cnv;
 
     ggml_tensor * self_k_rot = nullptr;
     ggml_tensor * self_v_rot = nullptr;
@@ -964,7 +974,8 @@ struct llm_graph_context {
             ggml_tensor * sinks,   // [n_head_q]
             ggml_tensor * v_mla,   // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
                   float   kq_scale,
-                    int   il) const;
+                    int   il,
+               uint32_t   attn_window = 0) const;
 
     int32_t build_kv_mem_active_len_all(
             int64_t n_mem_capacity) const;
@@ -1080,6 +1091,20 @@ struct llm_graph_context {
                     int   il) const;
 
     llm_graph_input_attn_kv_iswa * build_attn_inp_kv_iswa() const;
+
+    void build_qwen35_kv_baseline_selection(
+            ggml_tensor * q_cur,
+            ggml_tensor * k_cache,
+            ggml_tensor * kq_mask,
+                  float   kq_scale,
+                    int   il) const;
+
+    void build_qwen35_headkv_calibration(
+            ggml_tensor * q_cur,
+            ggml_tensor * k_cache,
+            ggml_tensor * kq_mask,
+                  float   kq_scale,
+                    int   il) const;
 
     // note: if k_cur or v_cur are not provided, they will not be stored in the memory
     ggml_tensor * build_attn(

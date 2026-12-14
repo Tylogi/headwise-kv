@@ -4,9 +4,11 @@
 #include "llama-io.h"
 #include "llama-model.h"
 #include "llama-context.h"
+#include "qwen35-kv-baseline.h"
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -14,6 +16,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -1124,9 +1127,10 @@ llama_kv_cache::llama_kv_cache(
                  uint32_t   kv_head_count,
                      bool   sparse_memory,
                   int32_t   sparse_memory_layer) :
-    model(model), hparams(model.hparams), v_trans(v_trans),
+    model(model), hparams(model.hparams),
+    type_k_cfg(type_k), type_v_cfg(type_v),
     kv_head_offset(kv_head_offset), kv_head_count(kv_head_count),
-    sparse_memory(sparse_memory), sparse_memory_layer(sparse_memory_layer),
+    sparse_memory(sparse_memory), sparse_memory_layer(sparse_memory_layer), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_pad(n_pad), n_swa(n_swa), swa_type(swa_type) {
 
     GGML_ASSERT(kv_size % n_pad == 0);
@@ -1369,6 +1373,21 @@ llama_kv_cache::llama_kv_cache(
 void llama_kv_cache::clear(bool data) {
     qwen35_kv_mem_runtime_clear();
 
+    baseline_physical_mask_ready = false;
+    baseline_physical_mask_seq_id = -1;
+    baseline_physical_mask_heads = 0;
+    baseline_physical_mask_words = 0;
+    baseline_physical_mask_bits.clear();
+    baseline_physical_mask_head_full.clear();
+    baseline_physical_mask_slot_positions.clear();
+    baseline_physical_mask_position_slots.clear();
+    baseline_physical_query_mask_bits.clear();
+    baseline_physical_query_positions.clear();
+    baseline_physical_sink_size = 0;
+    baseline_physical_recent_size = 0;
+    baseline_physical_pin_all = false;
+    baseline_physical_mask_trace_calls = 0;
+
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
         v_heads[s] = 0;
@@ -1377,6 +1396,84 @@ void llama_kv_cache::clear(bool data) {
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
+        }
+    }
+}
+
+void llama_kv_cache::baseline_physical_mask_set_slot(uint32_t slot, bool keep) {
+    if (baseline_physical_mask_mutation_suspended ||
+        !baseline_physical_mask_ready ||
+        slot >= get_size()) {
+        return;
+    }
+
+    const uint32_t word = slot >> 5;
+    const uint32_t mask = 1u << (slot & 31);
+    GGML_ASSERT(word < baseline_physical_mask_words);
+    GGML_ASSERT(
+            baseline_physical_mask_bits.size() ==
+            (size_t) baseline_physical_mask_heads*baseline_physical_mask_words);
+    for (uint32_t head = 0; head < baseline_physical_mask_heads; ++head) {
+        uint32_t & value =
+            baseline_physical_mask_bits[(size_t) head*baseline_physical_mask_words + word];
+        if (keep) {
+            value |= mask;
+        } else {
+            value &= ~mask;
+        }
+    }
+}
+
+void llama_kv_cache::baseline_physical_mask_remove_slot(uint32_t slot) {
+    if (baseline_physical_mask_mutation_suspended ||
+            !baseline_physical_mask_ready || slot >= get_size()) {
+        return;
+    }
+    GGML_ASSERT(baseline_physical_mask_slot_positions.size() == get_size());
+    const llama_pos pos = baseline_physical_mask_slot_positions[slot];
+    if (pos >= 0) {
+        const auto found = baseline_physical_mask_position_slots.find(pos);
+        if (found != baseline_physical_mask_position_slots.end() &&
+                found->second == slot) {
+            baseline_physical_mask_position_slots.erase(found);
+        }
+        baseline_physical_mask_slot_positions[slot] = -1;
+    }
+    baseline_physical_mask_set_slot(slot, false);
+}
+
+void llama_kv_cache::baseline_physical_mask_insert_slot(uint32_t slot, llama_pos pos) {
+    if (baseline_physical_mask_mutation_suspended ||
+            !baseline_physical_mask_ready || slot >= get_size()) {
+        return;
+    }
+    GGML_ASSERT(pos >= 0);
+    GGML_ASSERT(baseline_physical_mask_slot_positions.size() == get_size());
+    GGML_ASSERT(
+            baseline_physical_mask_head_full.size() == baseline_physical_mask_heads);
+    baseline_physical_mask_slot_positions[slot] = pos;
+    baseline_physical_mask_position_slots[pos] = slot;
+    baseline_physical_mask_set_slot(slot, true);
+
+    if (baseline_physical_recent_size == 0 ||
+            pos < (llama_pos) baseline_physical_recent_size) {
+        return;
+    }
+    const llama_pos expired = pos - (llama_pos) baseline_physical_recent_size;
+    if (expired < (llama_pos) baseline_physical_sink_size) {
+        return;
+    }
+    const auto found = baseline_physical_mask_position_slots.find(expired);
+    if (found == baseline_physical_mask_position_slots.end()) {
+        return;
+    }
+    const uint32_t expired_slot = found->second;
+    const uint32_t word = expired_slot >> 5;
+    const uint32_t mask = 1u << (expired_slot & 31);
+    for (uint32_t head = 0; head < baseline_physical_mask_heads; ++head) {
+        if (!baseline_physical_mask_head_full[head]) {
+            baseline_physical_mask_bits[
+                (size_t) head*baseline_physical_mask_words + word] &= ~mask;
         }
     }
 }
@@ -1404,6 +1501,7 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
             }
 
             if (cells.seq_has(i, seq_id) && cells.seq_rm(i, seq_id)) {
+                baseline_physical_mask_remove_slot(i);
                 if (new_head == cells.size()) {
                     new_head = i;
                 }
@@ -1428,6 +1526,7 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
                 }
 
                 cells.rm(i);
+                baseline_physical_mask_remove_slot(i);
 
                 if (new_head == cells.size()) {
                     new_head = i;
@@ -1717,6 +1816,31 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool 
 llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_ubatch> & ubatches) {
     llama_kv_cache::slot_info_vec_t res;
 
+    static const bool validate_baseline_mask_rollback = [] {
+        const char * value = std::getenv("QWEN35_KV_BASELINE_VALIDATE_PREPARE_MASK");
+        return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+    }();
+
+    std::vector<uint32_t> baseline_mask_before;
+    if (validate_baseline_mask_rollback && baseline_physical_mask_ready) {
+        baseline_mask_before = baseline_physical_mask_bits;
+    }
+
+    struct mask_mutation_guard {
+        explicit mask_mutation_guard(bool & suspended) :
+            suspended(suspended),
+            was_suspended(suspended) {
+            suspended = true;
+        }
+
+        ~mask_mutation_guard() {
+            suspended = was_suspended;
+        }
+
+        bool & suspended;
+        const bool was_suspended;
+    } mask_guard(baseline_physical_mask_mutation_suspended);
+
     struct state_t {
         slot_info sinfo; // slot info for the ubatch
 
@@ -1770,6 +1894,42 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
 
             cells.set(sinfo.idxs[s], it->v_cells[s]);
             head = it->v_heads_old[s];
+        }
+    }
+
+    if (!baseline_mask_before.empty()) {
+        if (baseline_physical_mask_bits != baseline_mask_before) {
+            LLAMA_LOG_ERROR("%s: physical baseline mask changed during speculative ubatch planning\n", __func__);
+            GGML_ABORT("physical baseline mask rollback validation failed");
+        }
+
+        static std::once_flag validation_logged;
+        std::call_once(validation_logged, [] {
+            std::fprintf(
+                    stderr,
+                    "KV baseline physical mask prepare rollback verified: "
+                    "prepare_rollback_verified=1\n");
+            std::fflush(stderr);
+        });
+
+        if (ubatches.size() > 1) {
+            static std::once_flag multi_ubatch_validation_logged;
+            const size_t n_tokens = std::accumulate(
+                    ubatches.begin(), ubatches.end(), (size_t) 0,
+                    [](size_t total, const llama_ubatch & ubatch) {
+                        return total + (size_t) ubatch.n_tokens;
+                    });
+            std::call_once(
+                    multi_ubatch_validation_logged,
+                    [n_ubatches = ubatches.size(), n_tokens] {
+                        std::fprintf(
+                                stderr,
+                                "KV baseline physical mask multi-ubatch rollback verified: "
+                                "prepare_multi_ubatch_rollback_verified=1 "
+                                "ubatches=%zu tokens=%zu\n",
+                                n_ubatches, n_tokens);
+                        std::fflush(stderr);
+                    });
         }
     }
 
@@ -2021,6 +2181,11 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                         if (sparse_memory && qwen35_kv_mem_runtime_keep(seq_id_cell, sparse_memory_layer, kv_head_offset, pos_cell)) {
                             can_use = false;
                         }
+                        if (sparse_memory && baseline_physical_mask_ready &&
+                                (baseline_physical_pin_all ||
+                                 (uint32_t) pos_cell < baseline_physical_sink_size)) {
+                            can_use = false;
+                        }
                     }
                 }
 
@@ -2068,6 +2233,18 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 
     assert(ubatch.n_tokens == sinfo.n_stream()*sinfo.size());
 
+    const bool snapshot_query_masks =
+        baseline_physical_mask_ready && baseline_physical_recent_size > 0;
+    if (snapshot_query_masks) {
+        GGML_ASSERT(sinfo.n_stream() == 1);
+        baseline_physical_query_positions.resize(ubatch.n_tokens);
+        baseline_physical_query_mask_bits.resize(
+                (size_t) ubatch.n_tokens*baseline_physical_mask_bits.size());
+    } else {
+        baseline_physical_query_positions.clear();
+        baseline_physical_query_mask_bits.clear();
+    }
+
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         for (uint32_t ii = 0; ii < sinfo.size(); ++ii) {
             const uint32_t i = s*sinfo.size() + ii;
@@ -2085,6 +2262,7 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
                 seq_pos_max_rm[seq_id] = std::max(seq_pos_max_rm[seq_id], pos);
 
                 cells.rm(idx);
+                baseline_physical_mask_remove_slot(idx);
             }
 
             cells.pos_set(idx, ubatch.pos[i]);
@@ -2099,6 +2277,20 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 
             for (int32_t s = 0; s < ubatch.n_seq_id[i]; s++) {
                 cells.seq_add(idx, ubatch.seq_id[i][s]);
+            }
+            if (baseline_physical_mask_ready) {
+                GGML_ASSERT(
+                        ubatch.n_seq_id[i] == 1 &&
+                        ubatch.seq_id[i][0] == baseline_physical_mask_seq_id);
+                baseline_physical_mask_insert_slot(idx, ubatch.pos[i]);
+                if (snapshot_query_masks) {
+                    baseline_physical_query_positions[i] = ubatch.pos[i];
+                    std::memcpy(
+                            baseline_physical_query_mask_bits.data() +
+                                (size_t) i*baseline_physical_mask_bits.size(),
+                            baseline_physical_mask_bits.data(),
+                            baseline_physical_mask_bits.size()*sizeof(uint32_t));
+                }
             }
         }
     }
@@ -2154,6 +2346,448 @@ uint32_t llama_kv_cache::get_n_stream() const {
     return n_stream;
 }
 
+std::vector<int32_t> llama_kv_cache::get_layer_ids() const {
+    std::vector<int32_t> result;
+    result.reserve(layers.size());
+    for (const auto & layer : layers) {
+        result.push_back((int32_t) layer.il);
+    }
+    return result;
+}
+
+static uint64_t kv_compact_hash_append(uint64_t hash, const void * data, size_t size) {
+    const auto * bytes = static_cast<const uint8_t *>(data);
+    for (size_t i = 0; i < size; ++i) {
+        hash ^= bytes[i];
+        hash *= UINT64_C(1099511628211);
+    }
+    return hash;
+}
+
+bool llama_kv_cache::export_compact_layer_heads(
+        llama_seq_id seq_id,
+        int32_t il,
+        const std::vector<std::vector<llama_pos>> & positions_by_head,
+        std::vector<llama_kv_compact_head_snapshot> & snapshots,
+        std::string & error) const {
+    snapshots.clear();
+    if (n_stream != 1 || seq_id < 0 || (size_t) seq_id >= seq_to_stream.size() ||
+            seq_to_stream[seq_id] != 0) {
+        error = "physical KV export requires one unified stream";
+        return false;
+    }
+    if (v_trans || type_k() != GGML_TYPE_F16 || type_v() != GGML_TYPE_F16) {
+        error = "physical KV export currently requires non-transposed F16 K/V";
+        return false;
+    }
+    const auto mapped = map_layer_ids.find(il);
+    if (mapped == map_layer_ids.end()) {
+        error = "source KV cache does not contain layer " + std::to_string(il);
+        return false;
+    }
+    const auto & layer = layers.at((size_t) mapped->second);
+    if (!layer.k || !layer.v) {
+        error = "source KV layer is missing K or V tensor";
+        return false;
+    }
+
+    const uint32_t total_heads = kv_head_count > 0 ? kv_head_count : hparams.n_head_kv(il);
+    if (positions_by_head.size() != total_heads) {
+        error = "physical KV export head count does not match source tensor";
+        return false;
+    }
+    const size_t k_row = ggml_row_size(type_k(), hparams.n_embd_head_k(il));
+    const size_t v_row = ggml_row_size(type_v(), hparams.n_embd_head_v(il));
+    if (layer.k->nb[1] != k_row*total_heads || layer.v->nb[1] != v_row*total_heads) {
+        error = "source K/V row layout is not separable by native KV head";
+        return false;
+    }
+
+    const auto & cells = v_cells[0];
+    std::unordered_map<llama_pos, uint32_t> position_to_slot;
+    position_to_slot.reserve(cells.get_used());
+    for (uint32_t slot = 0; slot < cells.size(); ++slot) {
+        if (cells.is_empty(slot) || !cells.seq_has(slot, seq_id)) {
+            continue;
+        }
+        const llama_pos pos = cells.pos_get(slot);
+        if (!position_to_slot.emplace(pos, slot).second) {
+            error = "source KV position maps to multiple slots";
+            return false;
+        }
+    }
+
+    std::vector<uint8_t> source_k(ggml_nbytes(layer.k));
+    std::vector<uint8_t> source_v(ggml_nbytes(layer.v));
+    ggml_backend_tensor_get(layer.k, source_k.data(), 0, source_k.size());
+    ggml_backend_tensor_get(layer.v, source_v.data(), 0, source_v.size());
+
+    snapshots.reserve(total_heads);
+    for (uint32_t local_head = 0; local_head < total_heads; ++local_head) {
+        const uint32_t global_head = kv_head_offset + local_head;
+        const auto & positions = positions_by_head[local_head];
+        if (!std::is_sorted(positions.begin(), positions.end()) ||
+                std::adjacent_find(positions.begin(), positions.end()) != positions.end()) {
+            error = "physical KV positions must be sorted and unique";
+            snapshots.clear();
+            return false;
+        }
+
+        llama_kv_compact_head_snapshot snapshot;
+        snapshot.il = il;
+        snapshot.kv_head = global_head;
+        snapshot.positions = positions;
+        snapshot.k_row_bytes = k_row;
+        snapshot.v_row_bytes = v_row;
+        snapshot.k_bytes.resize(k_row*positions.size());
+        snapshot.v_bytes.resize(v_row*positions.size());
+
+        uint64_t hash = UINT64_C(1469598103934665603);
+        for (size_t i = 0; i < positions.size(); ++i) {
+            const auto found = position_to_slot.find(positions[i]);
+            if (found == position_to_slot.end()) {
+                error = "selected physical KV position is not resident in source cache";
+                snapshots.clear();
+                return false;
+            }
+            const size_t source_k_offset = (size_t) found->second*layer.k->nb[1] + local_head*k_row;
+            const size_t source_v_offset = (size_t) found->second*layer.v->nb[1] + local_head*v_row;
+            if (source_k_offset + k_row > source_k.size() ||
+                    source_v_offset + v_row > source_v.size()) {
+                error = "selected physical KV row is outside source tensor";
+                snapshots.clear();
+                return false;
+            }
+            std::memcpy(snapshot.k_bytes.data() + i*k_row, source_k.data() + source_k_offset, k_row);
+            std::memcpy(snapshot.v_bytes.data() + i*v_row, source_v.data() + source_v_offset, v_row);
+            hash = kv_compact_hash_append(hash, &positions[i], sizeof(positions[i]));
+            hash = kv_compact_hash_append(hash, snapshot.k_bytes.data() + i*k_row, k_row);
+            hash = kv_compact_hash_append(hash, snapshot.v_bytes.data() + i*v_row, v_row);
+        }
+        snapshot.content_hash = hash;
+        snapshots.push_back(std::move(snapshot));
+    }
+    return true;
+}
+
+bool llama_kv_cache::import_compact_head(
+        llama_seq_id seq_id,
+        const llama_kv_compact_head_snapshot & snapshot,
+        std::string & error) {
+    if (n_stream != 1 || seq_id < 0 || (size_t) seq_id >= seq_to_stream.size() ||
+            seq_to_stream[seq_id] != 0 || kv_head_count != 1 ||
+            kv_head_offset != snapshot.kv_head || layers.size() != 1 ||
+            (int32_t) layers[0].il != snapshot.il) {
+        error = "destination KV cache does not match compact head snapshot";
+        return false;
+    }
+    if (v_trans || type_k() != GGML_TYPE_F16 || type_v() != GGML_TYPE_F16) {
+        error = "physical KV import currently requires non-transposed F16 K/V";
+        return false;
+    }
+    if (snapshot.positions.size() > get_size() ||
+            snapshot.k_bytes.size() != snapshot.k_row_bytes*snapshot.positions.size() ||
+            snapshot.v_bytes.size() != snapshot.v_row_bytes*snapshot.positions.size()) {
+        error = "compact head snapshot does not fit destination cache";
+        return false;
+    }
+
+    auto & layer = layers[0];
+    if (layer.k->nb[1] != snapshot.k_row_bytes || layer.v->nb[1] != snapshot.v_row_bytes) {
+        error = "destination K/V row size differs from compact snapshot";
+        return false;
+    }
+
+    clear(false);
+    auto & cells = v_cells[0];
+    for (uint32_t slot = 0; slot < snapshot.positions.size(); ++slot) {
+        const llama_pos pos = snapshot.positions[slot];
+        if (pos < 0) {
+            error = "compact head snapshot contains a negative position";
+            clear(false);
+            return false;
+        }
+        cells.pos_set(slot, pos);
+        cells.seq_add(slot, seq_id);
+    }
+    v_heads[0] = (uint32_t) snapshot.positions.size();
+
+    if (!snapshot.k_bytes.empty()) {
+        ggml_backend_tensor_set(layer.k, snapshot.k_bytes.data(), 0, snapshot.k_bytes.size());
+        ggml_backend_tensor_set(layer.v, snapshot.v_bytes.data(), 0, snapshot.v_bytes.size());
+    }
+
+    std::vector<uint8_t> verify_k(snapshot.k_bytes.size());
+    std::vector<uint8_t> verify_v(snapshot.v_bytes.size());
+    if (!verify_k.empty()) {
+        ggml_backend_tensor_get(layer.k, verify_k.data(), 0, verify_k.size());
+        ggml_backend_tensor_get(layer.v, verify_v.data(), 0, verify_v.size());
+    }
+    uint64_t verify_hash = UINT64_C(1469598103934665603);
+    for (size_t i = 0; i < snapshot.positions.size(); ++i) {
+        verify_hash = kv_compact_hash_append(verify_hash, &snapshot.positions[i], sizeof(snapshot.positions[i]));
+        verify_hash = kv_compact_hash_append(
+                verify_hash, verify_k.data() + i*snapshot.k_row_bytes, snapshot.k_row_bytes);
+        verify_hash = kv_compact_hash_append(
+                verify_hash, verify_v.data() + i*snapshot.v_row_bytes, snapshot.v_row_bytes);
+    }
+    if (verify_hash != snapshot.content_hash ||
+            verify_k != snapshot.k_bytes || verify_v != snapshot.v_bytes) {
+        error = "compact K/V upload failed bitwise readback verification";
+        clear(false);
+        return false;
+    }
+
+    const uint32_t n_q_heads = qwen35_kv_baseline_query_heads();
+    const uint32_t n_kv_heads = qwen35_kv_baseline_kv_heads();
+    if (n_q_heads == 0 || n_kv_heads == 0 || n_q_heads % n_kv_heads != 0 ||
+            snapshot.kv_head >= n_kv_heads) {
+        error = "compact mask geometry is invalid";
+        clear(false);
+        return false;
+    }
+    const uint32_t group = n_q_heads/n_kv_heads;
+    const uint32_t q_head_offset = snapshot.kv_head*group;
+    const auto baseline_mode = qwen35_kv_baseline_mode();
+    const uint32_t mask_heads = qwen35_kv_baseline_physical_mask_heads(snapshot.il, snapshot.kv_head);
+    GGML_ASSERT(mask_heads == 1 || mask_heads == group);
+    const uint32_t mask_words = (get_size() + 31)/32;
+    std::vector<uint32_t> mask_bits((size_t) mask_heads*mask_words, 0);
+    std::vector<uint8_t> mask_head_full(mask_heads, 0);
+    const bool fixed_policy =
+        baseline_mode == qwen35_kv_baseline_kind::streamingllm ||
+        baseline_mode == qwen35_kv_baseline_kind::duoattention;
+    const uint32_t sink_size = fixed_policy ? qwen35_kv_baseline_sink_size() : 0;
+    const uint32_t recent_size = fixed_policy ? qwen35_kv_baseline_recent_size() : 0;
+    const uint32_t prompt_tokens = qwen35_kv_baseline_prompt_tokens();
+    const uint32_t recent_begin =
+        prompt_tokens > recent_size ? prompt_tokens - recent_size : 0;
+    for (uint32_t local_head = 0; local_head < mask_heads; ++local_head) {
+        mask_head_full[local_head] =
+            qwen35_kv_baseline_query_head_requires_full(
+                snapshot.il, q_head_offset + local_head) ? 1 : 0;
+    }
+    for (uint32_t slot = 0; slot < snapshot.positions.size(); ++slot) {
+        bool kept_by_any_head = false;
+        for (uint32_t local_head = 0; local_head < mask_heads; ++local_head) {
+            const bool keep = fixed_policy ?
+                (mask_head_full[local_head] ||
+                 (uint32_t) snapshot.positions[slot] < sink_size ||
+                 (uint32_t) snapshot.positions[slot] >= recent_begin) :
+                baseline_mode == qwen35_kv_baseline_kind::adakv ||
+                qwen35_kv_baseline_keep(
+                        seq_id, snapshot.il, q_head_offset + local_head,
+                        snapshot.positions[slot]);
+            if (keep) {
+                mask_bits[(size_t) local_head*mask_words + (slot >> 5)] |=
+                    1u << (slot & 31);
+                kept_by_any_head = true;
+            }
+        }
+        if (!kept_by_any_head) {
+            error = "compact prompt slot is absent from every query-head membership mask";
+            clear(false);
+            return false;
+        }
+    }
+    baseline_physical_mask_seq_id = seq_id;
+    baseline_physical_mask_heads = mask_heads;
+    baseline_physical_mask_words = mask_words;
+    baseline_physical_mask_bits = std::move(mask_bits);
+    baseline_physical_mask_head_full = std::move(mask_head_full);
+    baseline_physical_mask_slot_positions.assign(get_size(), -1);
+    baseline_physical_mask_position_slots.clear();
+    for (uint32_t slot = 0; slot < snapshot.positions.size(); ++slot) {
+        baseline_physical_mask_slot_positions[slot] = snapshot.positions[slot];
+        baseline_physical_mask_position_slots[snapshot.positions[slot]] = slot;
+    }
+    baseline_physical_query_mask_bits.clear();
+    baseline_physical_query_positions.clear();
+    baseline_physical_sink_size = sink_size;
+    baseline_physical_recent_size = recent_size;
+    baseline_physical_pin_all = std::any_of(
+            baseline_physical_mask_head_full.begin(),
+            baseline_physical_mask_head_full.end(),
+            [](uint8_t full) { return full != 0; });
+    baseline_physical_mask_trace_calls = 0;
+    baseline_physical_mask_ready = true;
+    return true;
+}
+
+bool llama_kv_cache::init_fixed_baseline_head(
+        llama_seq_id seq_id,
+        int32_t il,
+        uint32_t kv_head,
+        std::string & error) {
+    if (!qwen35_kv_baseline_fixed_policy() ||
+            !qwen35_kv_baseline_selection_ready() ||
+            seq_id < 0 || il < 0) {
+        error = "fixed KV baseline state is not prepared";
+        return false;
+    }
+
+    const uint32_t n_q_heads = qwen35_kv_baseline_query_heads();
+    const uint32_t n_kv_heads = qwen35_kv_baseline_kv_heads();
+    if (n_q_heads == 0 || n_kv_heads == 0 ||
+            n_q_heads % n_kv_heads != 0 || kv_head >= n_kv_heads ||
+            kv_head_offset != kv_head || kv_head_count != 1) {
+        error = "fixed KV baseline cache geometry does not match one native KV head";
+        return false;
+    }
+
+    const uint32_t group = n_q_heads/n_kv_heads;
+    const uint32_t mask_heads = qwen35_kv_baseline_physical_mask_heads(il, kv_head);
+    GGML_ASSERT(mask_heads == 1 || mask_heads == group);
+    const uint32_t mask_words = (get_size() + 31)/32;
+
+    baseline_physical_mask_ready = false;
+    baseline_physical_mask_seq_id = seq_id;
+    baseline_physical_mask_heads = mask_heads;
+    baseline_physical_mask_words = mask_words;
+    baseline_physical_mask_bits.assign((size_t) mask_heads*mask_words, 0);
+    baseline_physical_mask_head_full.assign(mask_heads, 0);
+    for (uint32_t local_head = 0; local_head < mask_heads; ++local_head) {
+        const uint32_t q_head = kv_head*group + local_head;
+        baseline_physical_mask_head_full[local_head] =
+            qwen35_kv_baseline_query_head_requires_full(il, q_head) ? 1 : 0;
+    }
+    baseline_physical_mask_slot_positions.assign(get_size(), -1);
+    baseline_physical_mask_position_slots.clear();
+    baseline_physical_query_mask_bits.clear();
+    baseline_physical_query_positions.clear();
+    baseline_physical_sink_size = qwen35_kv_baseline_sink_size();
+    baseline_physical_recent_size = qwen35_kv_baseline_recent_size();
+    baseline_physical_pin_all = std::any_of(
+            baseline_physical_mask_head_full.begin(),
+            baseline_physical_mask_head_full.end(),
+            [](uint8_t full) { return full != 0; });
+    baseline_physical_mask_trace_calls = 0;
+    baseline_physical_mask_ready = true;
+
+    // A slot restore serializes the fixed-head KV cells, but the derived
+    // query-head membership masks are request metadata and are intentionally
+    // not part of the sequence-state file.  Rebuild them from restored cell
+    // positions.  Inserting in position order recreates the exact
+    // sink+sliding-recent mask for streaming heads while full DuoAttention
+    // heads remain pinned.
+    std::vector<std::pair<llama_pos, uint32_t>> restored_slots;
+    if ((size_t) seq_id >= seq_to_stream.size()) {
+        error = "fixed KV baseline sequence ID is outside the stream map";
+        baseline_physical_mask_ready = false;
+        return false;
+    }
+    const auto & cells = v_cells[seq_to_stream[seq_id]];
+    restored_slots.reserve(cells.size());
+    for (uint32_t slot = 0; slot < cells.size(); ++slot) {
+        if (!cells.is_empty(slot) && cells.seq_has(slot, seq_id)) {
+            const llama_pos pos = cells.pos_get(slot);
+            if (pos < 0) {
+                error = "restored fixed KV baseline cell has a negative position";
+                baseline_physical_mask_ready = false;
+                return false;
+            }
+            restored_slots.emplace_back(pos, slot);
+        }
+    }
+    std::sort(restored_slots.begin(), restored_slots.end());
+    for (size_t i = 1; i < restored_slots.size(); ++i) {
+        if (restored_slots[i - 1].first == restored_slots[i].first) {
+            error = "restored fixed KV baseline contains duplicate positions";
+            baseline_physical_mask_ready = false;
+            return false;
+        }
+    }
+    if (restored_slots.empty()) {
+        // Normal request initialization happens before its first prefill and
+        // therefore has no cells yet.  Explicit slot restores are separately
+        // required to pass validate_fixed_kv_baseline_restore(), which rejects
+        // an empty restored head before this initializer is reached.
+        error.clear();
+        return true;
+    }
+    const uint32_t restored_prefix_tokens =
+        (uint32_t) restored_slots.back().first + 1;
+    if (restored_prefix_tokens > qwen35_kv_baseline_prompt_tokens()) {
+        error = "restored fixed KV prefix exceeds the current full prompt";
+        baseline_physical_mask_ready = false;
+        return false;
+    }
+    const bool contains_full_head = std::any_of(
+            baseline_physical_mask_head_full.begin(),
+            baseline_physical_mask_head_full.end(),
+            [](uint8_t full) { return full != 0; });
+    const uint32_t recent =
+        baseline_physical_recent_size == 0 ?
+            restored_prefix_tokens :
+            std::min(restored_prefix_tokens, baseline_physical_recent_size);
+    const uint32_t recent_start = restored_prefix_tokens - recent;
+    const uint32_t sink_end = std::min(
+            recent_start, baseline_physical_sink_size);
+    const size_t required_streaming_cells =
+        (size_t) sink_end + (restored_prefix_tokens - recent_start);
+    size_t observed_streaming_cells = 0;
+    for (size_t i = 0; i < restored_slots.size(); ++i) {
+        const uint32_t pos = (uint32_t) restored_slots[i].first;
+        const bool streaming_required =
+            pos < sink_end || pos >= recent_start;
+        observed_streaming_cells += streaming_required ? 1 : 0;
+        if (contains_full_head && pos != i) {
+            error = "restored fixed KV prefix for a full head is not contiguous";
+            baseline_physical_mask_ready = false;
+            return false;
+        }
+    }
+    if (contains_full_head &&
+            restored_slots.size() != restored_prefix_tokens) {
+        error = "restored fixed KV prefix for a full head is incomplete";
+        baseline_physical_mask_ready = false;
+        return false;
+    }
+    if (!contains_full_head &&
+            observed_streaming_cells != required_streaming_cells) {
+        error = "restored fixed KV prefix is missing sink or recent cells";
+        baseline_physical_mask_ready = false;
+        return false;
+    }
+
+    // Restored sparse caches may contain occupied-but-expired decode-reserve
+    // cells in the gap between sink and recent.  Preserve their slot/position
+    // bookkeeping so they can be overwritten later, but rebuild membership
+    // directly: full query heads see all cells while streaming query heads see
+    // only the required sink and recent ranges.
+    for (const auto & [pos, slot] : restored_slots) {
+        baseline_physical_mask_slot_positions[slot] = pos;
+        baseline_physical_mask_position_slots[pos] = slot;
+        const uint32_t word = slot >> 5;
+        const uint32_t mask = 1u << (slot & 31);
+        const bool streaming_required =
+            (uint32_t) pos < sink_end || (uint32_t) pos >= recent_start;
+        for (uint32_t head = 0; head < baseline_physical_mask_heads; ++head) {
+            if (baseline_physical_mask_head_full[head] ||
+                    streaming_required) {
+                baseline_physical_mask_bits[
+                    (size_t) head*baseline_physical_mask_words + word] |= mask;
+            }
+        }
+    }
+    std::fprintf(
+            stderr,
+            "KV baseline restored mask rebuilt: seq=%d layer=%d kv_head=%u "
+            "restored_cells=%zu required_streaming=%zu reserve_extras=%zu "
+            "first_pos=%d last_pos=%d\n",
+            seq_id,
+            il,
+            kv_head,
+            restored_slots.size(),
+            required_streaming_cells,
+            restored_slots.size() - observed_streaming_cells,
+            (int) restored_slots.front().first,
+            (int) restored_slots.back().first);
+    std::fflush(stderr);
+    error.clear();
+    return true;
+}
+
 bool llama_kv_cache::get_has_shift() const {
     bool result = false;
 
@@ -2165,11 +2799,11 @@ bool llama_kv_cache::get_has_shift() const {
 }
 
 ggml_type llama_kv_cache::type_k() const {
-    return layers[0].k->type;
+    return type_k_cfg;
 }
 
 ggml_type llama_kv_cache::type_v() const {
-    return layers[0].v->type;
+    return type_v_cfg;
 }
 
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
@@ -2579,7 +3213,7 @@ struct args_set_input_kq_mask {
 };
 
 template<bool causal, bool swa, bool is_2d, bool alibi>
-static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, float * data) {
+static void set_input_kq_mask_core(const args_set_input_kq_mask & args, float * data, bool tight_reuse) {
   //const auto & hparams = args.hparams;
     const auto & ubatch  = args.ubatch;
 
@@ -2594,6 +3228,9 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, float * 
     const int64_t n_tps    = args.n_tps;
 
     // the min position in the batch for each sequence
+    const bool reuse_rows = !alibi && (!tight_reuse || n_tps > 1);
+    llama_pos seq_pos_max[LLAMA_MAX_SEQ];
+    std::fill(seq_pos_max, seq_pos_max + LLAMA_MAX_SEQ, INT32_MIN);
     llama_pos seq_pos_min[LLAMA_MAX_SEQ];
     std::fill(seq_pos_min, seq_pos_min + LLAMA_MAX_SEQ, INT32_MAX);
 
@@ -2601,6 +3238,7 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, float * 
         const llama_seq_id seq_id = ubatch->seq_id[i][0];
 
         seq_pos_min[seq_id] = std::min(seq_pos_min[seq_id], ubatch->pos[i]);
+        seq_pos_max[seq_id] = std::max(seq_pos_max[seq_id], ubatch->pos[i]);
     }
 
     for (uint32_t s = 0; s < n_stream; ++s) {
@@ -2634,7 +3272,7 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, float * 
 
             auto & idxs = seq_idxs[seq_id];
 
-            if (!alibi) {
+            if (reuse_rows) {
                 if (seq_srct.find(seq_id) != seq_srct.end()) {
                     const uint32_t srct = seq_srct[seq_id];
 
@@ -2655,7 +3293,7 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, float * 
                 uint32_t j = jj;
 
                 // we have an exiting mask for this sequence -> update just seq_idxs
-                if (!alibi) {
+                if (reuse_rows) {
                     if (prev) {
                         if (jj >= idxs.size()) {
                             break;
@@ -2676,10 +3314,19 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, float * 
 
                 p0 = cells.pos_get(j);
 
-                if (!alibi) {
+                if (reuse_rows) {
                     if (!prev) {
                         // record all cells for which: p0 >= seq_pos_min[seq_id] - n_swa - 32
-                        if (p0 + (int32_t) (n_swa + 32) >= seq_pos_min[seq_id]) {
+                        const int64_t lo = seq_pos_min[seq_id];
+                        const int64_t hi = seq_pos_max[seq_id];
+                        // Across this sequence's queries, only the causal boundary
+                        // (including equal-position M-RoPE) and the sliding-window
+                        // boundary can change. All other cells copy exactly.
+                        const bool changes_causal = causal && p0 >= lo && p0 <= hi;
+                        const int64_t edge = int64_t(p0) + n_swa;
+                        const bool changes_swa = swa && edge >= lo && edge <= hi;
+                        if ((!tight_reuse && p0 + (int32_t) (n_swa + 32) >= lo) ||
+                            (tight_reuse && (changes_causal || changes_swa))) {
                             idxs.push_back(j);
                         }
                     }
@@ -2720,6 +3367,30 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, float * 
 skip:
                 data[idst + j] = -INFINITY;
             }
+        }
+    }
+}
+
+
+template<bool causal, bool swa, bool is_2d, bool alibi>
+static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, float * data) {
+    static const bool requested = [] {
+        const char * env = std::getenv("QWEN35_FAST_KQ_MASK");
+        return env && std::strcmp(env, "1") == 0;
+    }();
+    static const bool validate = [] {
+        const char * env = std::getenv("QWEN35_FAST_KQ_MASK_VALIDATE");
+        return env && std::strcmp(env, "1") == 0;
+    }();
+    const bool fast = requested && !alibi && (!swa ||
+        args.swa_type == LLAMA_SWA_TYPE_NONE || args.swa_type == LLAMA_SWA_TYPE_STANDARD);
+    set_input_kq_mask_core<causal, swa, is_2d, alibi>(args, data, fast);
+    if (fast && validate) {
+        const size_t count = size_t(args.n_kv)*args.n_tps*args.n_stream;
+        std::vector<float> reference(count);
+        set_input_kq_mask_core<causal, swa, is_2d, alibi>(args, reference.data(), false);
+        if (std::memcmp(data, reference.data(), count*sizeof(float)) != 0) {
+            GGML_ABORT("Fast KQ mask differs from the admitted reference");
         }
     }
 }
@@ -2815,6 +3486,47 @@ void llama_kv_cache::set_input_kq_mask_window(ggml_tensor * dst, const llama_uba
 
 void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const {
     set_input_kq_mask_window(dst, ubatch, causal_attn, UINT32_MAX);
+}
+
+void llama_kv_cache::set_input_kq_mask_window_positions(
+        ggml_tensor * dst,
+        const llama_ubatch * ubatch,
+        uint32_t n_kv) const {
+    if (!(dst && dst->buffer)) {
+        return;
+    }
+
+    GGML_ASSERT(dst->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+
+    const int64_t n_stream = dst->ne[3];
+    const int64_t n_tps = ubatch->n_tokens / n_stream;
+
+    GGML_ASSERT(n_stream > 0 && ubatch->n_tokens == n_stream*n_tps);
+    GGML_ASSERT(dst->ne[0] >= (int64_t) n_kv + n_tps);
+    GGML_ASSERT(dst->ne[1] == 1 && dst->ne[2] == 1);
+
+    for (int64_t s = 0; s < n_stream; ++s) {
+        int32_t * data = (int32_t *) ((char *) dst->data + s*dst->nb[3]);
+        std::fill(data, data + dst->ne[0], -1);
+
+        const int64_t token0 = s*n_tps;
+        const llama_seq_id seq_id = ubatch->seq_id[token0][0];
+        const auto & cells = v_cells.at(seq_to_stream.at(seq_id));
+
+        GGML_ASSERT(n_kv <= cells.size());
+        for (uint32_t ik = 0; ik < n_kv; ++ik) {
+            if (!cells.is_empty(ik) && cells.seq_has(ik, seq_id)) {
+                data[ik] = cells.pos_get(ik);
+            }
+        }
+
+        for (int64_t iq = 0; iq < n_tps; ++iq) {
+            const int64_t token = token0 + iq;
+            GGML_ASSERT(ubatch->seq_id[token][0] == seq_id);
+            data[n_kv + iq] = ubatch->pos[token];
+        }
+    }
 }
 
 void llama_kv_cache::set_input_kq_mask_window_memory(
@@ -3113,6 +3825,387 @@ void llama_kv_cache::set_input_kq_mask_per_head_windows(
                 }
             }
         }
+    }
+}
+
+void llama_kv_cache::set_input_kq_mask_baseline(
+        ggml_tensor * dst,
+        const llama_ubatch * ubatch,
+        bool causal_attn,
+        int32_t il) const {
+    const uint32_t n_tokens = ubatch->n_tokens;
+
+    GGML_ASSERT(dst && dst->buffer);
+    GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+
+    float * data = (float *) dst->data;
+    const int64_t n_kv = dst->ne[0];
+    const int64_t n_stream = dst->ne[3];
+    const int64_t n_head_q = dst->ne[2];
+    GGML_ASSERT(n_tokens%n_stream == 0);
+    const int64_t n_tps = n_tokens/n_stream;
+
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        for (uint32_t ii = 0; ii < n_tps; ++ii) {
+            const uint32_t i = s*n_tps + ii;
+            const llama_seq_id seq_id = ubatch->seq_id[i][0];
+            const llama_pos p1 = ubatch->pos[i];
+            const auto & cells = v_cells.at(seq_to_stream[seq_id]);
+
+            for (int64_t h = 0; h < n_head_q; ++h) {
+                const uint64_t idst = n_kv*(ii + n_tps*(h + n_head_q*s));
+                for (uint32_t j = 0; j < n_kv; ++j) {
+                    float value = -INFINITY;
+                    if (!cells.is_empty(j) && cells.seq_has(j, seq_id)) {
+                        const llama_pos p0 = cells.pos_get(j);
+                        const bool causal_ok = !causal_attn || p0 <= p1;
+                        if (causal_ok && qwen35_kv_baseline_keep(seq_id, il, (uint32_t) h, p0)) {
+                            value = hparams.use_alibi ? -std::abs(p0 - p1) : 0.0f;
+                        }
+                    }
+                    data[idst + j] = value;
+                }
+            }
+        }
+    }
+}
+
+void llama_kv_cache::set_input_kq_mask_baseline_positions(
+        ggml_tensor * dst,
+        const llama_ubatch * ubatch,
+        int32_t il,
+        uint32_t n_kv) const {
+    GGML_ASSERT(dst && dst->buffer && dst->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+
+    const int64_t n_stream = dst->ne[3];
+    const int64_t n_tps = ubatch->n_tokens/n_stream;
+    const int64_t n_kv_heads = dst->ne[2];
+    const uint32_t n_q_heads = qwen35_kv_baseline_query_heads();
+    GGML_ASSERT(n_stream > 0 && ubatch->n_tokens == n_stream*n_tps);
+    GGML_ASSERT(n_kv_heads > 0 && n_q_heads > 0 && n_q_heads % n_kv_heads == 0);
+    GGML_ASSERT(dst->ne[0] >= (int64_t) n_kv + n_tps && dst->ne[1] == 1);
+
+    const uint32_t group = n_q_heads/(uint32_t) n_kv_heads;
+    for (int64_t s = 0; s < n_stream; ++s) {
+        const int64_t token0 = s*n_tps;
+        const llama_seq_id seq_id = ubatch->seq_id[token0][0];
+        const auto & cells = v_cells.at(seq_to_stream.at(seq_id));
+        GGML_ASSERT(n_kv <= cells.size());
+
+        for (int64_t kvh = 0; kvh < n_kv_heads; ++kvh) {
+            int32_t * data = (int32_t *) ((char *) dst->data + s*dst->nb[3] + kvh*dst->nb[2]);
+            std::fill(data, data + dst->ne[0], -1);
+            const uint32_t qh = (uint32_t) kvh*group;
+            for (uint32_t ik = 0; ik < n_kv; ++ik) {
+                if (!cells.is_empty(ik) && cells.seq_has(ik, seq_id)) {
+                    const llama_pos pos = cells.pos_get(ik);
+                    if (qwen35_kv_baseline_keep(seq_id, il, qh, pos)) {
+                        data[ik] = pos;
+                    }
+                }
+            }
+            for (int64_t iq = 0; iq < n_tps; ++iq) {
+                const int64_t token = token0 + iq;
+                GGML_ASSERT(ubatch->seq_id[token][0] == seq_id);
+                data[n_kv + iq] = ubatch->pos[token];
+            }
+        }
+    }
+}
+
+void llama_kv_cache::set_input_kq_mask_baseline_bitset(
+        ggml_tensor * dst,
+        const llama_ubatch * ubatch,
+        const slot_info & sinfo,
+        int32_t il) const {
+    GGML_ASSERT(dst && dst->buffer && dst->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+
+    const int64_t n_stream = dst->ne[3];
+    const int64_t n_tps = ubatch->n_tokens/n_stream;
+    const int64_t n_descriptor_heads = dst->ne[2];
+    const uint32_t n_q_heads = qwen35_kv_baseline_query_heads();
+    const uint32_t n_slots = get_size();
+    const uint32_t n_words = (uint32_t) dst->ne[0] - (uint32_t) n_tps;
+    GGML_ASSERT(n_stream == 1 && "HeadKV compact masks currently require one sequence per decode batch");
+    GGML_ASSERT(sinfo.n_stream() == 1 && sinfo.size() == (size_t) n_tps);
+    GGML_ASSERT(n_descriptor_heads > 0 && n_q_heads % n_descriptor_heads == 0);
+    GGML_ASSERT(n_words >= (n_slots + 31)/32 && dst->ne[1] == 1);
+
+    const llama_seq_id seq_id = ubatch->seq_id[0][0];
+    const uintptr_t layout_id = reinterpret_cast<uintptr_t>(this);
+    const auto & cells = v_cells.at(seq_to_stream.at(seq_id));
+    GGML_ASSERT(cells.size() == n_slots);
+
+    if (!qwen35_kv_baseline_slot_layout_ready(seq_id, layout_id)) {
+        std::vector<llama_pos> slot_positions(n_slots, -1);
+        for (uint32_t slot = 0; slot < n_slots; ++slot) {
+            if (!cells.is_empty(slot) && cells.seq_has(slot, seq_id)) {
+                slot_positions[slot] = cells.pos_get(slot);
+            }
+        }
+        if (!qwen35_kv_baseline_prepare_slot_layout(seq_id, layout_id, slot_positions.data(), n_slots)) {
+            throw std::runtime_error("failed to prepare HeadKV compact slot layout");
+        }
+    }
+
+    std::vector<uint32_t> current_slots(n_tps);
+    std::vector<llama_pos> current_positions(n_tps);
+    for (int64_t iq = 0; iq < n_tps; ++iq) {
+        const uint32_t slot = sinfo.idxs[0][iq];
+        GGML_ASSERT(slot < n_slots && ubatch->seq_id[iq][0] == seq_id);
+        GGML_ASSERT(!cells.is_empty(slot) && cells.seq_has(slot, seq_id));
+        GGML_ASSERT(cells.pos_get(slot) == ubatch->pos[iq]);
+        current_slots[iq] = slot;
+        current_positions[iq] = ubatch->pos[iq];
+    }
+    if (!qwen35_kv_baseline_decode_batch_matches(
+                seq_id, layout_id, current_slots.data(), current_positions.data(), (uint32_t) n_tps)) {
+        baseline_slot_positions_scratch.assign(n_slots, -1);
+        for (uint32_t slot = 0; slot < n_slots; ++slot) {
+            if (!cells.is_empty(slot) && cells.seq_has(slot, seq_id)) {
+                baseline_slot_positions_scratch[slot] = cells.pos_get(slot);
+            }
+        }
+        if (!qwen35_kv_baseline_begin_decode_batch(
+                    seq_id, layout_id, current_slots.data(), current_positions.data(), (uint32_t) n_tps,
+                    baseline_slot_positions_scratch.data(), n_slots)) {
+            throw std::runtime_error("failed to update HeadKV compact decode layout");
+        }
+    }
+
+    const char * validate_env = std::getenv("QWEN35_KV_BASELINE_VALIDATE_BITSET");
+    const bool validate_first_decode = validate_env && std::strcmp(validate_env, "1") == 0 &&
+        current_positions[0] == (llama_pos) qwen35_kv_baseline_prompt_tokens();
+    if (validate_env && std::strcmp(validate_env, "1") == 0 &&
+            current_positions[0] < (llama_pos) qwen35_kv_baseline_prompt_tokens() + 32) {
+        std::fprintf(stderr, "HeadKV compact mask batch: layer=%d n_tps=%lld pos0=%d\n",
+            il, (long long) n_tps, (int) current_positions[0]);
+    }
+    const uint32_t group = n_q_heads/(uint32_t) n_descriptor_heads;
+    for (int64_t h = 0; h < n_descriptor_heads; ++h) {
+        const uint32_t q_head = (uint32_t) h*group;
+        uint32_t * data = (uint32_t *) ((char *) dst->data + h*dst->nb[2]);
+        if (!qwen35_kv_baseline_fill_keep_bitset(
+                    seq_id, layout_id, il, q_head, n_slots, data, n_words)) {
+            throw std::runtime_error("failed to fill HeadKV compact keep bitset");
+        }
+        if (n_tps == 1) {
+            data[current_slots[0] >> 5] |= 1u << (current_slots[0] & 31);
+        }
+        for (int64_t iq = 0; iq < n_tps; ++iq) {
+            data[n_words + iq] = current_slots[iq];
+        }
+        if (validate_first_decode) {
+            qwen35_kv_baseline_validate_keep_bitset(
+                    seq_id, layout_id, il, q_head,
+                    baseline_slot_positions_scratch.data(), n_slots,
+                    current_positions.data(), (uint32_t) n_tps, data, n_words);
+        }
+    }
+}
+
+void llama_kv_cache::set_input_kq_mask_baseline_physical_bitset(
+        ggml_tensor * dst,
+        const llama_ubatch * ubatch,
+        const slot_info & sinfo,
+        int32_t il,
+        uint32_t q_head_offset) const {
+    const auto mask_started = std::chrono::steady_clock::now();
+    GGML_ASSERT(dst && dst->buffer && dst->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+
+    const int64_t n_stream = dst->ne[3];
+    const int64_t n_tps = ubatch->n_tokens/n_stream;
+    const int64_t n_descriptor_heads = dst->ne[2];
+    const uint32_t n_slots = get_size();
+    const uint32_t bitset_words = (n_slots + 31)/32;
+    const uint32_t n_q_heads = qwen35_kv_baseline_query_heads();
+    const uint32_t n_kv_heads = qwen35_kv_baseline_kv_heads();
+    GGML_ASSERT(n_stream == 1 && ubatch->n_tokens == n_tps);
+    GGML_ASSERT(sinfo.n_stream() == 1 && sinfo.size() == (size_t) n_tps);
+    GGML_ASSERT(n_descriptor_heads > 0 && q_head_offset + n_descriptor_heads <= n_q_heads);
+    GGML_ASSERT(dst->ne[1] == 1);
+
+    const llama_seq_id seq_id = ubatch->seq_id[0][0];
+    const auto & cells = v_cells.at(seq_to_stream.at(seq_id));
+    GGML_ASSERT(cells.size() == n_slots);
+
+    const auto baseline_mode = qwen35_kv_baseline_mode();
+    const bool fixed_streaming_policy =
+        baseline_mode == qwen35_kv_baseline_kind::streamingllm ||
+        baseline_mode == qwen35_kv_baseline_kind::duoattention;
+    const uint32_t descriptor_words = fixed_streaming_policy ?
+        bitset_words*(uint32_t) n_tps + (uint32_t) n_tps :
+        bitset_words + (uint32_t) n_tps;
+    GGML_ASSERT(dst->ne[0] >= descriptor_words);
+
+    std::vector<uint32_t> current_slots((size_t) n_tps);
+    for (int64_t iq = 0; iq < n_tps; ++iq) {
+        const uint32_t slot = sinfo.idxs[0][iq];
+        GGML_ASSERT(slot < n_slots && ubatch->seq_id[iq][0] == seq_id);
+        GGML_ASSERT(!cells.is_empty(slot) && cells.seq_has(slot, seq_id));
+        GGML_ASSERT(cells.pos_get(slot) == ubatch->pos[iq]);
+        GGML_ASSERT(iq == 0 || ubatch->pos[iq] > ubatch->pos[iq - 1]);
+        for (int64_t jq = 0; jq < iq; ++jq) {
+            GGML_ASSERT(current_slots[(size_t) jq] != slot);
+        }
+        current_slots[(size_t) iq] = slot;
+    }
+
+    // Graph reservation happens before a server request establishes its
+    // sequence policy. Supply a causal placeholder only for that dry run.
+    // Real requests prepare the fixed physical cache before their first token.
+    if (fixed_streaming_policy && !qwen35_kv_baseline_selection_ready()) {
+        const uint32_t tail_offset = bitset_words*(uint32_t) n_tps;
+        for (int64_t local_head = 0; local_head < n_descriptor_heads; ++local_head) {
+            uint32_t * data = (uint32_t *) ((char *) dst->data + local_head*dst->nb[2]);
+            std::fill(data, data + dst->ne[0], 0);
+            for (int64_t iq = 0; iq < n_tps; ++iq) {
+                uint32_t * query_bits = data + (size_t) iq*bitset_words;
+                for (uint32_t slot = 0; slot < n_slots; ++slot) {
+                    if (!cells.is_empty(slot) && cells.seq_has(slot, seq_id) &&
+                            cells.pos_get(slot) <= ubatch->pos[iq]) {
+                        query_bits[slot >> 5] |= 1u << (slot & 31);
+                    }
+                }
+                for (const uint32_t slot : current_slots) {
+                    query_bits[slot >> 5] &= ~(1u << (slot & 31));
+                }
+                data[tail_offset + iq] = current_slots[(size_t) iq];
+            }
+        }
+        return;
+    }
+
+    GGML_ASSERT(
+            baseline_physical_mask_ready &&
+            baseline_physical_mask_seq_id == seq_id &&
+            baseline_physical_mask_heads == (uint32_t) n_descriptor_heads &&
+            baseline_physical_mask_words == (n_slots + 31)/32 &&
+            baseline_physical_mask_bits.size() ==
+                (size_t) baseline_physical_mask_heads*baseline_physical_mask_words &&
+            n_kv_heads > 0 && n_q_heads % n_kv_heads == 0 &&
+            q_head_offset == kv_head_offset*(n_q_heads/n_kv_heads) &&
+            il == sparse_memory_layer);
+
+    if (fixed_streaming_policy && !baseline_physical_pin_all) {
+        const uint32_t budget =
+            baseline_physical_sink_size + baseline_physical_recent_size;
+        if (budget > get_size() || (uint32_t) n_tps > get_size() - budget) {
+            throw std::runtime_error(
+                    "StreamingLLM/DuoAttention decode ubatch exceeds physical scratch reserve");
+        }
+    }
+    if (fixed_streaming_policy) {
+        GGML_ASSERT(
+                baseline_physical_query_positions.size() == (size_t) n_tps &&
+                baseline_physical_query_mask_bits.size() ==
+                    (size_t) n_tps*baseline_physical_mask_bits.size());
+        for (int64_t iq = 0; iq < n_tps; ++iq) {
+            GGML_ASSERT(
+                    baseline_physical_query_positions[(size_t) iq] ==
+                    ubatch->pos[iq]);
+        }
+    }
+
+    // Current-batch slots must only be supplied through the descriptor tail.
+    // The CUDA bitset protocol releases those slots incrementally for query iq,
+    // which preserves causality when a decode ubatch contains multiple tokens.
+    const char * validate_env = std::getenv("QWEN35_KV_BASELINE_VALIDATE_BITSET");
+    const bool validate_first_decode =
+        validate_env && std::strcmp(validate_env, "1") == 0 &&
+        ubatch->pos[0] == (llama_pos) qwen35_kv_baseline_prompt_tokens();
+    if (validate_first_decode) {
+        std::fprintf(
+                stderr,
+                "KV baseline physical mask validation: layer=%d q_head_offset=%u "
+                "descriptor_heads=%lld slots=%u n_tps=%lld\n",
+                il, kv_head_offset, (long long) n_descriptor_heads, n_slots, (long long) n_tps);
+    }
+
+    for (int64_t local_head = 0; local_head < n_descriptor_heads; ++local_head) {
+        uint32_t * data = (uint32_t *) ((char *) dst->data + local_head*dst->nb[2]);
+        std::fill(data, data + dst->ne[0], 0);
+        const uint32_t q_head =
+            baseline_mode == qwen35_kv_baseline_kind::adakv ||
+            baseline_mode == qwen35_kv_baseline_kind::streamingllm ?
+                q_head_offset : q_head_offset + (uint32_t) local_head;
+        if (fixed_streaming_policy) {
+            for (int64_t iq = 0; iq < n_tps; ++iq) {
+                uint32_t * query_bits = data + (size_t) iq*bitset_words;
+                const uint32_t * source_bits =
+                    baseline_physical_query_mask_bits.data() +
+                    (size_t) iq*baseline_physical_mask_bits.size() +
+                    (size_t) local_head*bitset_words;
+                std::memcpy(
+                        query_bits, source_bits,
+                        (size_t) bitset_words*sizeof(uint32_t));
+                for (const uint32_t slot : current_slots) {
+                    query_bits[slot >> 5] &= ~(1u << (slot & 31));
+                }
+            }
+        } else {
+            std::memcpy(
+                    data,
+                    baseline_physical_mask_bits.data() +
+                        (size_t) local_head*baseline_physical_mask_words,
+                    (size_t) baseline_physical_mask_words*sizeof(uint32_t));
+            for (const uint32_t slot : current_slots) {
+                data[slot >> 5] &= ~(1u << (slot & 31));
+            }
+        }
+        const uint32_t tail_offset =
+            fixed_streaming_policy ? bitset_words*(uint32_t) n_tps : bitset_words;
+        for (int64_t iq = 0; iq < n_tps; ++iq) {
+            data[tail_offset + iq] = current_slots[(size_t) iq];
+        }
+        if (validate_first_decode) {
+            for (int64_t iq = 0; iq < n_tps; ++iq) {
+                const uint32_t * query_bits = fixed_streaming_policy ?
+                    data + (size_t) iq*bitset_words : data;
+                for (uint32_t slot = 0; slot < n_slots; ++slot) {
+                    const llama_pos key_pos =
+                        cells.is_empty(slot) || !cells.seq_has(slot, seq_id) ?
+                            -1 : cells.pos_get(slot);
+                    const bool expected =
+                        key_pos >= 0 && key_pos <= ubatch->pos[iq] &&
+                        qwen35_kv_baseline_attention_keep(
+                            seq_id, il, q_head, key_pos, ubatch->pos[iq]);
+                    bool actual =
+                        (query_bits[slot >> 5] & (1u << (slot & 31))) != 0;
+                    for (int64_t jq = 0; !actual && jq <= iq; ++jq) {
+                        actual = slot == data[tail_offset + jq];
+                    }
+                    if (expected != actual) {
+                        throw std::runtime_error(
+                                "physical KV baseline mask mismatch: layer=" +
+                                std::to_string(il) +
+                                " q_head=" + std::to_string(q_head) +
+                                " query=" + std::to_string(iq) +
+                                " slot=" + std::to_string(slot) +
+                                " key_pos=" + std::to_string(key_pos));
+                    }
+                }
+            }
+        }
+    }
+
+    const char * trace_env = std::getenv("QWEN35_KV_BASELINE_MASK_TRACE");
+    if (trace_env && std::strcmp(trace_env, "1") == 0) {
+        const double elapsed_us = std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now() - mask_started).count();
+        std::fprintf(
+                stderr,
+                "KV baseline mask trace: call=%llu layer=%d kv_head=%u "
+                "descriptor_heads=%lld queries=%lld words=%u copied_words=%llu "
+                "slot_scans=0 elapsed_us=%.3f\n",
+                (unsigned long long) ++baseline_physical_mask_trace_calls,
+                il, kv_head_offset, (long long) n_descriptor_heads,
+                (long long) n_tps, bitset_words,
+                (unsigned long long) n_descriptor_heads*n_tps*bitset_words,
+                elapsed_us);
     }
 }
 
@@ -3891,6 +4984,10 @@ uint32_t llama_kv_cache_context::get_n_kv() const {
     return n_kv;
 }
 
+uint32_t llama_kv_cache_context::get_size() const {
+    return kv->get_size();
+}
+
 ggml_type llama_kv_cache_context::type_k() const {
     return kv->type_k();
 }
@@ -3975,6 +5072,10 @@ void llama_kv_cache_context::set_input_kq_mask_window(ggml_tensor * dst, const l
     kv->set_input_kq_mask_window(dst, ubatch, causal_attn, n_swa_override);
 }
 
+void llama_kv_cache_context::set_input_kq_mask_window_positions(ggml_tensor * dst, const llama_ubatch * ubatch) const {
+    kv->set_input_kq_mask_window_positions(dst, ubatch, n_kv);
+}
+
 void llama_kv_cache_context::set_input_kq_mask_window_memory(
         ggml_tensor * dst,
         const llama_ubatch * ubatch,
@@ -4010,6 +5111,27 @@ void llama_kv_cache_context::set_input_kq_mask_combined_memory_local(
 
 void llama_kv_cache_context::set_input_kq_mask_per_head_windows(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, const std::vector<uint32_t> & q_head_windows) const {
     kv->set_input_kq_mask_per_head_windows(dst, ubatch, causal_attn, q_head_windows);
+}
+
+void llama_kv_cache_context::set_input_kq_mask_baseline(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, int32_t il) const {
+    kv->set_input_kq_mask_baseline(dst, ubatch, causal_attn, il);
+}
+
+void llama_kv_cache_context::set_input_kq_mask_baseline_positions(ggml_tensor * dst, const llama_ubatch * ubatch, int32_t il) const {
+    kv->set_input_kq_mask_baseline_positions(dst, ubatch, il, get_n_kv());
+}
+
+void llama_kv_cache_context::set_input_kq_mask_baseline_bitset(ggml_tensor * dst, const llama_ubatch * ubatch, int32_t il) const {
+    kv->set_input_kq_mask_baseline_bitset(dst, ubatch, sinfos[i_cur], il);
+}
+
+void llama_kv_cache_context::set_input_kq_mask_baseline_physical_bitset(
+        ggml_tensor * dst,
+        const llama_ubatch * ubatch,
+        int32_t il,
+        uint32_t q_head_offset) const {
+    kv->set_input_kq_mask_baseline_physical_bitset(
+            dst, ubatch, sinfos[i_cur], il, q_head_offset);
 }
 
 void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {

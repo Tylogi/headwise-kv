@@ -10,6 +10,7 @@
 #include "llama-memory-hybrid.h"
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
+#include "qwen35-kv-baseline.h"
 
 #include <algorithm>
 #include <cassert>
@@ -21,6 +22,8 @@
 #include <numeric>
 #include <sstream>
 #include <unordered_set>
+#include <unordered_map>
+#include <cstdio>
 
 // dedup helpers
 
@@ -241,19 +244,150 @@ static bool qwen35_has_contiguous_positions(const llama_ubatch & ubatch) {
     return true;
 }
 
+static bool headwise_can_use_window_position_mask(
+    const llama_ubatch & ubatch,
+        const llama_cparams & cparams,
+        uint32_t window) {
+    const char * gemma_windows_by_layer = std::getenv("GEMMA4_FULL_KV_WINDOWS_BY_LAYER");
+    const char * gemma_shared_windows   = std::getenv("GEMMA4_FULL_KV_WINDOWS");
+    const char * qwen_windows_by_layer  = std::getenv("QWEN35_PER_KV_WINDOWS_BY_LAYER");
+    const char * qwen_shared_windows    = std::getenv("QWEN35_PER_KV_WINDOWS");
+    const bool gemma_headwise = (gemma_windows_by_layer && *gemma_windows_by_layer) ||
+                                (gemma_shared_windows && *gemma_shared_windows);
+    const bool qwen_headwise  = (qwen_windows_by_layer && *qwen_windows_by_layer) ||
+                                (qwen_shared_windows && *qwen_shared_windows);
+    const char * gemma_enabled = std::getenv("GEMMA4_FULL_KV_HEADWISE");
+    const char * qwen_enabled  = std::getenv("QWEN35_PER_KV_HEADWISE");
+    const bool gemma_active = gemma_headwise &&
+        !(gemma_enabled && *gemma_enabled && std::atoi(gemma_enabled) == 0);
+    const bool qwen_active = qwen_headwise &&
+        !(qwen_enabled && *qwen_enabled && std::atoi(qwen_enabled) == 0);
+    if (!gemma_active && !qwen_active) {
+        return false;
+    }
+    if (window == 0 || !cparams.flash_attn || !cparams.causal_attn || ubatch.n_tokens <= 1) {
+        return false;
+    }
+    if (ubatch.is_pos_2d() || !ubatch.equal_seqs() || ubatch.n_seqs_unq != 1) {
+        return false;
+    }
+    return true;
+}
+
+static ggml_tensor * build_attn_inp_kq_mask_window_positions(
+        ggml_context * ctx,
+        const llama_kv_cache_context * mctx,
+        const llama_ubatch & ubatch,
+        const llama_cparams & cparams) {
+    const int64_t n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
+    const int64_t n_tps = ubatch.n_tokens/n_stream;
+    const int64_t n_desc = GGML_PAD(mctx->get_n_kv() + n_tps, 4);
+
+    GGML_ASSERT(n_stream == 1);
+    GGML_ASSERT(ubatch.n_tokens == n_stream*n_tps);
+
+    ggml_tensor * res = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_desc, 1, 1, n_stream);
+    ggml_set_input(res);
+    ggml_set_name(res, "attn_inp_kq_mask_window_positions");
+    return res;
+}
+
+static bool can_reuse_kq_mask_window_positions(
+        const ggml_tensor * mask,
+        const llama_kv_cache_context * mctx,
+        const llama_ubatch & ubatch,
+        const llama_cparams & cparams) {
+    const int64_t n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
+    const int64_t n_tps = ubatch.n_tokens/n_stream;
+    const int64_t n_desc = GGML_PAD(mctx->get_n_kv() + n_tps, 4);
+
+    return mask->type == GGML_TYPE_I32 &&
+        mask->ne[0] == n_desc && mask->ne[1] == 1 &&
+        mask->ne[2] == 1 && mask->ne[3] == n_stream;
+}
+
+static ggml_tensor * build_attn_inp_kq_mask_baseline(
+        ggml_context * ctx,
+        const llama_kv_cache_context * mctx,
+        const llama_ubatch & ubatch,
+        const llama_cparams & cparams,
+        const llama_hparams & hparams,
+        int32_t il) {
+    const int64_t n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
+    const int64_t n_tps = ubatch.n_tokens/n_stream;
+    ggml_tensor * mask = nullptr;
+    const auto mode = qwen35_kv_baseline_mode();
+    const char * headkv_mask_impl = std::getenv("QWEN35_HEADKV_MASK_IMPL");
+    const bool headkv_dense_reference = headkv_mask_impl &&
+        std::strcmp(headkv_mask_impl, "dense_reference") == 0;
+    if (cparams.flash_attn &&
+            (mode == qwen35_kv_baseline_kind::adakv ||
+             (mode == qwen35_kv_baseline_kind::headkv && !headkv_dense_reference))) {
+        const int64_t n_words = (mctx->get_size() + 31)/32;
+        const int64_t n_desc = GGML_PAD(n_words + n_tps, 4);
+        const int64_t n_heads = mode == qwen35_kv_baseline_kind::adakv ?
+            hparams.n_head_kv(il) : hparams.n_head(il);
+        mask = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_desc, 1, n_heads, n_stream);
+    } else {
+        mask = ggml_new_tensor_4d(
+                ctx, GGML_TYPE_F32, mctx->get_n_kv(), n_tps, hparams.n_head(il), n_stream);
+    }
+    ggml_set_input(mask);
+    ggml_format_name(mask, "attn_inp_kq_mask_kv_baseline_l%u", il);
+    return mask;
+}
+
+static void set_input_kq_mask_baseline(
+        const llama_kv_cache_context * mctx,
+        ggml_tensor * mask,
+        const llama_ubatch * ubatch,
+        bool causal_attn,
+        int32_t il) {
+    if (mask->type == GGML_TYPE_I32) {
+        mctx->set_input_kq_mask_baseline_bitset(mask, ubatch, il);
+    } else {
+        mctx->set_input_kq_mask_baseline(mask, ubatch, causal_attn, il);
+    }
+}
+
+static bool can_reuse_kq_mask_baseline(
+        const ggml_tensor * mask,
+        const llama_kv_cache_context * mctx,
+        const llama_ubatch & ubatch,
+        const llama_cparams & cparams,
+        const llama_hparams & hparams,
+        int32_t il) {
+    const int64_t n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
+    const int64_t n_tps = ubatch.n_tokens/n_stream;
+    if (mask->type == GGML_TYPE_I32) {
+        const int64_t n_words = (mctx->get_size() + 31)/32;
+        const int64_t n_heads = qwen35_kv_baseline_mode() == qwen35_kv_baseline_kind::adakv ?
+            hparams.n_head_kv(il) : hparams.n_head(il);
+        return mask->ne[0] == GGML_PAD(n_words + n_tps, 4) &&
+            mask->ne[1] == 1 && mask->ne[2] == n_heads && mask->ne[3] == n_stream;
+    }
+    return mask->ne[0] == mctx->get_n_kv() && mask->ne[1] == n_tps &&
+        mask->ne[2] == hparams.n_head(il) && mask->ne[3] == n_stream;
+}
+
 struct qwen35_shared_kq_mask {
     uint32_t window = 0;
     int64_t  n_kv   = 0;
     ggml_tensor * raw = nullptr;
     ggml_tensor * cnv = nullptr;
+    bool compact_positions = false;
 };
+
+static uint32_t qwen35_physical_mask_heads(const llama_kv_cache_iswa_context * mctx, size_t i) {
+    return qwen35_kv_baseline_physical_mask_heads(
+            mctx->get_head_cache_layer(i), mctx->get_head_cache_kvh(i));
+}
 
 static void qwen35_push_head_kq_mask(
         ggml_context * ctx,
-        const llama_kv_cache_context * mctx_head,
+        const llama_kv_cache_iswa_context * mctx,
         const llama_ubatch & ubatch,
         const llama_cparams & cparams,
-        uint32_t window,
         bool skip_dense_mask,
         const char * name_prefix,
         size_t i,
@@ -266,24 +400,49 @@ static void qwen35_push_head_kq_mask(
         return;
     }
 
+    const auto * mctx_head = mctx->get_head_cache(i);
+    if (mctx->is_baseline_physical_cache(i)) {
+        GGML_ASSERT(cparams.flash_attn);
+        const int64_t n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
+        const int64_t n_tps = ubatch.n_tokens/n_stream;
+        const int64_t n_heads = qwen35_physical_mask_heads(mctx, i);
+        GGML_ASSERT(n_stream == 1 && n_heads > 0);
+        const int64_t n_desc = GGML_PAD(
+                qwen35_kv_baseline_descriptor_words(
+                    (uint32_t) mctx_head->get_size(), (uint32_t) n_tps),
+                4);
+        ggml_tensor * mask = ggml_new_tensor_4d(
+                ctx, GGML_TYPE_I32, n_desc, 1, n_heads, n_stream);
+        ggml_set_input(mask);
+        ggml_format_name(mask, "%s_physical_%zu", name_prefix, i);
+        raw_out.push_back(mask);
+        cnv_out.push_back(mask);
+        return;
+    }
+
     const int64_t n_kv = mctx_head->get_n_kv();
+    const uint32_t window = mctx->get_head_cache_window(i);
+    const bool use_positions = headwise_can_use_window_position_mask(ubatch, cparams, window);
     const bool use_suffix = window == 0 && qwen35_can_use_full_suffix_mask(ubatch, cparams);
-    const int64_t n_mask = use_suffix ? std::min<int64_t>(n_kv, ubatch.n_tokens + 255) : n_kv;
+    const int64_t n_mask = use_positions ? GGML_PAD(n_kv + ubatch.n_tokens, 4) :
+        (use_suffix ? std::min<int64_t>(n_kv, ubatch.n_tokens + 255) : n_kv);
     for (const auto & entry : shared) {
-        if (entry.window == window && entry.n_kv == n_mask) {
+        if (entry.window == window && entry.n_kv == n_mask && entry.compact_positions == use_positions) {
             raw_out.push_back(entry.raw);
             cnv_out.push_back(entry.cnv);
             return;
         }
     }
 
-    ggml_tensor * mask = use_suffix ?
-        build_attn_inp_kq_mask_suffix(ctx, mctx_head, ubatch, cparams) :
-        build_attn_inp_kq_mask(ctx, mctx_head, ubatch, cparams);
+    ggml_tensor * mask = use_positions ?
+        build_attn_inp_kq_mask_window_positions(ctx, mctx_head, ubatch, cparams) :
+        (use_suffix ? build_attn_inp_kq_mask_suffix(ctx, mctx_head, ubatch, cparams) :
+                      build_attn_inp_kq_mask(ctx, mctx_head, ubatch, cparams));
     ggml_format_name(mask, "%s_%zu", name_prefix, i);
-    ggml_tensor * mask_cnv = cparams.flash_attn ? ggml_cast(ctx, mask, GGML_TYPE_F16) : mask;
+    ggml_tensor * mask_cnv = use_positions ? mask :
+        (cparams.flash_attn ? ggml_cast(ctx, mask, GGML_TYPE_F16) : mask);
 
-    shared.push_back({ window, n_mask, mask, mask_cnv });
+    shared.push_back({ window, n_mask, mask, mask_cnv, use_positions });
     raw_out.push_back(mask);
     cnv_out.push_back(mask_cnv);
 }
@@ -1101,6 +1260,12 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
     if (self_kq_mask_per_q_head) {
         mctx->set_input_kq_mask_per_head_windows(self_kq_mask_per_q_head, ubatch, cparams.causal_attn, self_kq_mask_per_q_head_windows);
     }
+    for (uint32_t il = 0; il < self_kq_mask_baseline_layer.size(); ++il) {
+        if (tensor_has_buffer(self_kq_mask_baseline_layer[il])) {
+            set_input_kq_mask_baseline(
+                    mctx, self_kq_mask_baseline_layer[il], ubatch, cparams.causal_attn, (int32_t) il);
+        }
+    }
 
     if (self_k_rot) {
         mctx->set_input_k_rot(self_k_rot);
@@ -1129,6 +1294,13 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
         res &= self_kq_mask_per_q_head->ne[0] == mctx->get_n_kv();
         res &= self_kq_mask_per_q_head->ne[1] == params.ubatch.n_tokens / (params.cparams.kv_unified ? 1 : params.ubatch.n_seqs_unq);
         res &= self_kq_mask_per_q_head->ne[3] == (params.cparams.kv_unified ? 1 : params.ubatch.n_seqs_unq);
+    }
+    for (uint32_t il = 0; il < self_kq_mask_baseline_layer.size(); ++il) {
+        ggml_tensor * mask = self_kq_mask_baseline_layer[il];
+        if (!tensor_has_buffer(mask)) {
+            continue;
+        }
+        res &= can_reuse_kq_mask_baseline(mask, mctx, params.ubatch, params.cparams, hparams, (int32_t) il);
     }
 
     return res;
@@ -1161,6 +1333,62 @@ ggml_tensor * llm_graph_input_attn_kv_iswa::get_kq_mask_head_layer(int32_t il, s
     return self_kq_mask_head_layer_cnv.at(idx);
 }
 
+
+// Preserve last-writer semantics for masks already aliased by graph construction.
+// KV index updates still execute for every head. Memory/baseline masks are excluded.
+template<typename Context>
+static std::unordered_map<ggml_tensor *, size_t> qwen35_last_head_mask_writers(
+        const Context * context,
+        const std::vector<ggml_tensor *> & masks,
+        const std::vector<ggml_tensor *> & k_idxs,
+        const std::vector<ggml_tensor *> & v_idxs,
+        const llama_ubatch * ubatch) {
+    static const bool enabled = [] {
+        const char * value = std::getenv("QWEN35_DEDUP_KQ_MASK");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    static const bool audit = [] {
+        const char * value = std::getenv("QWEN35_KQ_MASK_STATS");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    std::unordered_map<ggml_tensor *, size_t> last;
+    if (!enabled && !audit) return last;
+    std::unordered_set<ggml_tensor *> excluded;
+    size_t dense = 0, positions = 0, active = 0;
+    GGML_ASSERT(masks.size() == k_idxs.size() && masks.size() == v_idxs.size());
+    for (size_t i = 0; i < masks.size(); ++i) {
+        if (!tensor_has_buffer(masks[i]) ||
+                (!context->is_head_memory_cache(i) &&
+                 (!tensor_has_buffer(k_idxs[i]) || !tensor_has_buffer(v_idxs[i])))) continue;
+        ++active;
+        if (masks[i]->type == GGML_TYPE_I32) ++positions; else ++dense;
+        if (context->is_head_memory_cache(i) || context->is_baseline_physical_cache(i)) {
+            excluded.insert(masks[i]);
+        } else {
+            last[masks[i]] = i;
+        }
+    }
+    for (auto * mask : excluded) last.erase(mask);
+    if (audit) {
+        static bool seen_prefill = false, seen_decode = false;
+        bool & seen = ubatch->n_tokens > 1 ? seen_prefill : seen_decode;
+        if (!seen) {
+            size_t skipped = 0;
+            for (size_t i = 0; i < masks.size(); ++i) {
+                const auto found = last.find(masks[i]);
+                if (found != last.end() && found->second != i &&
+                        tensor_has_buffer(k_idxs[i]) && tensor_has_buffer(v_idxs[i])) ++skipped;
+            }
+            std::fprintf(stderr, "KQ mask fill audit: n_tokens=%u n_pos=%u dense=%zu i32=%zu active=%zu unique_normal=%zu skipped=%zu dedup=%d\n",
+                    ubatch->n_tokens, ubatch->n_pos, dense, positions, active, last.size(), enabled ? skipped : 0, enabled ? 1 : 0);
+            std::fflush(stderr);
+            seen = true;
+        }
+    }
+    if (!enabled) last.clear();
+    return last;
+}
+
 void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     if (tensor_has_buffer(self_k_idxs)) {
         mctx->get_base()->set_input_k_idxs(self_k_idxs, ubatch);
@@ -1185,6 +1413,8 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
         mctx_extra->set_input_v_idxs(self_v_idxs_swa_extra[i], ubatch);
         mctx_extra->set_input_kq_mask(self_kq_mask_swa_extra[i], ubatch, cparams.causal_attn);
     }
+    const auto last_head_mask_writers = qwen35_last_head_mask_writers(mctx,
+            self_kq_mask_head, self_k_idxs_head, self_v_idxs_head, ubatch);
     for (size_t i = 0; i < self_k_idxs_head.size(); ++i) {
         const auto * mctx_head = mctx->get_head_cache(i);
         if (!mctx->is_head_memory_cache(i)) {
@@ -1256,7 +1486,21 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
         if (!tensor_has_buffer(self_kq_mask_head[i])) {
             continue;
         }
-        if (mctx->is_head_memory_cache(i)) {
+        const auto last_writer = last_head_mask_writers.find(self_kq_mask_head[i]);
+        if (last_writer != last_head_mask_writers.end() && last_writer->second != i) continue;
+        if (mctx->is_baseline_physical_cache(i)) {
+            const uint32_t n_q_heads = qwen35_kv_baseline_query_heads();
+            const uint32_t n_kv_heads = qwen35_kv_baseline_kv_heads();
+            GGML_ASSERT(self_kq_mask_head[i]->type == GGML_TYPE_I32 &&
+                    n_q_heads > 0 && n_kv_heads > 0 && n_q_heads % n_kv_heads == 0);
+            const uint32_t q_head_offset =
+                mctx->get_head_cache_kvh(i)*(n_q_heads/n_kv_heads);
+            mctx_head->set_input_kq_mask_baseline_physical_bitset(
+                    self_kq_mask_head[i], ubatch,
+                    mctx->get_head_cache_layer(i), q_head_offset);
+        } else if (self_kq_mask_head[i]->type == GGML_TYPE_I32) {
+            mctx_head->set_input_kq_mask_window_positions(self_kq_mask_head[i], ubatch);
+        } else if (mctx->is_head_memory_cache(i)) {
             const uint32_t mem_chunk = qwen35_env_u32("QWEN35_KV_MEM_CHUNK", 1536);
             const uint32_t mem_topk  = qwen35_kv_mem_topk_for_window(
                     mctx->get_head_cache_window(i), qwen35_env_u32("QWEN35_KV_MEM_TOPK", 64));
@@ -1286,6 +1530,12 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
             } else {
                 mctx_head->set_input_kq_mask(self_kq_mask_head_layer[idx], ubatch, cparams.causal_attn);
             }
+        }
+    }
+    for (uint32_t il = 0; il < self_kq_mask_baseline_layer.size(); ++il) {
+        if (tensor_has_buffer(self_kq_mask_baseline_layer[il])) {
+            set_input_kq_mask_baseline(
+                    mctx->get_base(), self_kq_mask_baseline_layer[il], ubatch, cparams.causal_attn, (int32_t) il);
         }
     }
 
@@ -1356,7 +1606,25 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
         }
         res &= self_k_idxs_head[i]->ne[0] == params.ubatch.n_tokens;
         if (tensor_has_buffer(self_kq_mask_head[i])) {
-            if (mctx->get_head_cache_window(i) == 0 &&
+            if (mctx->is_baseline_physical_cache(i)) {
+                const int64_t n_stream = params.cparams.kv_unified ? 1 : params.ubatch.n_seqs_unq;
+                const int64_t n_tps = params.ubatch.n_tokens/n_stream;
+                const int64_t n_heads = qwen35_physical_mask_heads(mctx, i);
+                const int64_t n_desc = GGML_PAD(
+                        qwen35_kv_baseline_descriptor_words(
+                            (uint32_t) mctx->get_head_cache(i)->get_size(),
+                            (uint32_t) n_tps),
+                        4);
+                res &= self_kq_mask_head[i]->type == GGML_TYPE_I32 &&
+                    n_heads > 0 &&
+                    self_kq_mask_head[i]->ne[0] == n_desc &&
+                    self_kq_mask_head[i]->ne[1] == 1 &&
+                    self_kq_mask_head[i]->ne[2] == n_heads &&
+                    self_kq_mask_head[i]->ne[3] == n_stream;
+            } else if (self_kq_mask_head[i]->type == GGML_TYPE_I32) {
+                res &= can_reuse_kq_mask_window_positions(
+                        self_kq_mask_head[i], mctx->get_head_cache(i), params.ubatch, params.cparams);
+            } else if (mctx->get_head_cache_window(i) == 0 &&
                     qwen35_can_use_full_suffix_mask(params.ubatch, params.cparams) &&
                     self_kq_mask_head[i]->ne[0] != mctx->get_head_cache(i)->get_n_kv()) {
                 res &= qwen35_has_contiguous_positions(params.ubatch);
@@ -1386,6 +1654,13 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
             }
             res &= can_reuse_kq_mask(self_kq_mask_head_layer[idx], mctx->get_head_cache(i), params.ubatch, params.cparams);
         }
+    }
+    for (uint32_t il = 0; il < self_kq_mask_baseline_layer.size(); ++il) {
+        ggml_tensor * mask = self_kq_mask_baseline_layer[il];
+        if (!tensor_has_buffer(mask)) {
+            continue;
+        }
+        res &= can_reuse_kq_mask_baseline(mask, mctx->get_base(), params.ubatch, params.cparams, hparams, (int32_t) il);
     }
 
     return res;
@@ -1426,6 +1701,12 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
     mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
 
     mctx->get_attn()->set_input_kq_mask(inp_attn->self_kq_mask, ubatch, cparams.causal_attn);
+    for (uint32_t il = 0; il < inp_attn->self_kq_mask_baseline_layer.size(); ++il) {
+        if (tensor_has_buffer(inp_attn->self_kq_mask_baseline_layer[il])) {
+            set_input_kq_mask_baseline(
+                    mctx->get_attn(), inp_attn->self_kq_mask_baseline_layer[il], ubatch, cparams.causal_attn, (int32_t) il);
+        }
+    }
 
     if (inp_attn->self_k_rot) {
         mctx->get_attn()->set_input_k_rot(inp_attn->self_k_rot);
@@ -1460,6 +1741,13 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
   //res &= inp_attn->self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
 
     res &= can_reuse_kq_mask(inp_attn->self_kq_mask, mctx->get_attn(), params.ubatch, params.cparams);
+    for (uint32_t il = 0; il < inp_attn->self_kq_mask_baseline_layer.size(); ++il) {
+        ggml_tensor * mask = inp_attn->self_kq_mask_baseline_layer[il];
+        if (!tensor_has_buffer(mask)) {
+            continue;
+        }
+        res &= can_reuse_kq_mask_baseline(mask, mctx->get_attn(), params.ubatch, params.cparams, inp_attn->hparams, (int32_t) il);
+    }
 
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
 
@@ -1544,6 +1832,8 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
         ctx_extra->set_input_v_idxs(inp_attn->self_v_idxs_swa_extra[i], ubatch);
         ctx_extra->set_input_kq_mask(inp_attn->self_kq_mask_swa_extra[i], ubatch, cparams.causal_attn);
     }
+    const auto last_head_mask_writers = qwen35_last_head_mask_writers(attn_ctx,
+            inp_attn->self_kq_mask_head, inp_attn->self_k_idxs_head, inp_attn->self_v_idxs_head, ubatch);
     for (size_t i = 0; i < inp_attn->self_k_idxs_head.size(); ++i) {
         const auto * ctx_head = attn_ctx->get_head_cache(i);
         if (!attn_ctx->is_head_memory_cache(i)) {
@@ -1615,7 +1905,21 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
         if (!tensor_has_buffer(inp_attn->self_kq_mask_head[i])) {
             continue;
         }
-        if (attn_ctx->is_head_memory_cache(i)) {
+        const auto last_writer = last_head_mask_writers.find(inp_attn->self_kq_mask_head[i]);
+        if (last_writer != last_head_mask_writers.end() && last_writer->second != i) continue;
+        if (attn_ctx->is_baseline_physical_cache(i)) {
+            const uint32_t n_q_heads = qwen35_kv_baseline_query_heads();
+            const uint32_t n_kv_heads = qwen35_kv_baseline_kv_heads();
+            GGML_ASSERT(inp_attn->self_kq_mask_head[i]->type == GGML_TYPE_I32 &&
+                    n_q_heads > 0 && n_kv_heads > 0 && n_q_heads % n_kv_heads == 0);
+            const uint32_t q_head_offset =
+                attn_ctx->get_head_cache_kvh(i)*(n_q_heads/n_kv_heads);
+            ctx_head->set_input_kq_mask_baseline_physical_bitset(
+                    inp_attn->self_kq_mask_head[i], ubatch,
+                    attn_ctx->get_head_cache_layer(i), q_head_offset);
+        } else if (inp_attn->self_kq_mask_head[i]->type == GGML_TYPE_I32) {
+            ctx_head->set_input_kq_mask_window_positions(inp_attn->self_kq_mask_head[i], ubatch);
+        } else if (attn_ctx->is_head_memory_cache(i)) {
             const uint32_t mem_chunk = qwen35_env_u32("QWEN35_KV_MEM_CHUNK", 1536);
             const uint32_t mem_topk  = qwen35_kv_mem_topk_for_window(
                     attn_ctx->get_head_cache_window(i), qwen35_env_u32("QWEN35_KV_MEM_TOPK", 64));
@@ -1737,7 +2041,26 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
         }
         res &= inp_attn->self_k_idxs_head[i]->ne[0] == params.ubatch.n_tokens;
         if (tensor_has_buffer(inp_attn->self_kq_mask_head[i])) {
-            if (attn_ctx->get_head_cache_window(i) == 0 &&
+            if (attn_ctx->is_baseline_physical_cache(i)) {
+                const int64_t n_stream =
+                    params.cparams.kv_unified ? 1 : params.ubatch.n_seqs_unq;
+                const int64_t n_tps = params.ubatch.n_tokens/n_stream;
+                const int64_t n_heads = qwen35_physical_mask_heads(attn_ctx, i);
+                const int64_t n_desc = GGML_PAD(
+                        qwen35_kv_baseline_descriptor_words(
+                            (uint32_t) attn_ctx->get_head_cache(i)->get_size(),
+                            (uint32_t) n_tps),
+                        4);
+                res &= inp_attn->self_kq_mask_head[i]->type == GGML_TYPE_I32 &&
+                    n_heads > 0 &&
+                    inp_attn->self_kq_mask_head[i]->ne[0] == n_desc &&
+                    inp_attn->self_kq_mask_head[i]->ne[1] == 1 &&
+                    inp_attn->self_kq_mask_head[i]->ne[2] == n_heads &&
+                    inp_attn->self_kq_mask_head[i]->ne[3] == n_stream;
+            } else if (inp_attn->self_kq_mask_head[i]->type == GGML_TYPE_I32) {
+                res &= can_reuse_kq_mask_window_positions(
+                        inp_attn->self_kq_mask_head[i], attn_ctx->get_head_cache(i), params.ubatch, params.cparams);
+            } else if (attn_ctx->get_head_cache_window(i) == 0 &&
                     qwen35_can_use_full_suffix_mask(params.ubatch, params.cparams) &&
                     inp_attn->self_kq_mask_head[i]->ne[0] != attn_ctx->get_head_cache(i)->get_n_kv()) {
                 res &= qwen35_has_contiguous_positions(params.ubatch);
@@ -2971,7 +3294,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * sinks,
          ggml_tensor * v_mla,
                float   kq_scale,
-                 int   il) const {
+                 int   il,
+            uint32_t   attn_window) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -3004,6 +3328,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
         cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
                                   hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+        if (kq_mask && kq_mask->type == GGML_TYPE_I32) {
+            GGML_ASSERT(attn_window > 0);
+            ggml_flash_attn_ext_set_window(cur, (int32_t) attn_window);
+        }
         cb(cur, LLAMA_TENSOR_NAME_FATTN, il);
 
         ggml_flash_attn_ext_add_sinks(cur, sinks);
@@ -3571,6 +3899,27 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
                 inp->self_kq_mask_window_cnv.push_back(cparams.flash_attn ? ggml_cast(ctx0, mask, GGML_TYPE_F16) : mask);
             }
         }
+
+        const auto baseline_mode = qwen35_kv_baseline_mode();
+        const bool adaptive_baseline =
+            baseline_mode == qwen35_kv_baseline_kind::adakv ||
+            baseline_mode == qwen35_kv_baseline_kind::headkv;
+        if (adaptive_baseline &&
+                qwen35_kv_baseline_selection_ready() &&
+                !qwen35_kv_baseline_physical_ready()) {
+            inp->self_kq_mask_baseline_layer.resize(hparams.n_layer, nullptr);
+            inp->self_kq_mask_baseline_layer_cnv.resize(hparams.n_layer, nullptr);
+            for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+                if (!qwen35_kv_baseline_layer_ready((int32_t) il)) {
+                    continue;
+                }
+                ggml_tensor * mask = build_attn_inp_kq_mask_baseline(
+                        ctx0, mctx_cur, ubatch, cparams, hparams, (int32_t) il);
+                inp->self_kq_mask_baseline_layer[il] = mask;
+                inp->self_kq_mask_baseline_layer_cnv[il] = mask->type == GGML_TYPE_I32 ? mask :
+                    (cparams.flash_attn ? ggml_cast(ctx0, mask, GGML_TYPE_F16) : mask);
+            }
+        }
     }
 
     inp->self_k_rot = mctx_cur->build_input_k_rot(ctx0);
@@ -3620,22 +3969,28 @@ ggml_tensor * llm_graph_context::build_attn(
 
     const auto * mctx_cur = inp->mctx;
 
-    // store to KV cache
-    {
-        const auto & k_idxs = inp->get_k_idxs();
-        const auto & v_idxs = inp->get_v_idxs();
+    const auto & k_idxs = inp->get_k_idxs();
+    const auto & v_idxs = inp->get_v_idxs();
+    ggml_tensor * k_after = mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il);
+    ggml_build_forward_expand(gf, k_after);
+    ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
 
-        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
-        ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+    ggml_tensor * kq_mask = inp->get_kq_mask();
+    if (ggml_tensor * baseline_mask = inp->get_kq_mask_baseline_layer(il)) {
+        kq_mask = baseline_mask;
     }
 
-    const auto & kq_mask = inp->get_kq_mask();
-
     ggml_tensor * q = q_cur;
-    ggml_tensor * k = mctx_cur->get_k(ctx0, il);
+    ggml_tensor * k_ref = mctx_cur->get_k(ctx0, il);
+    ggml_tensor * k = llm_graph_view_like_after_write(ctx0, k_after, k_ref);
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, kq_scale, il);
+    build_qwen35_kv_baseline_selection(q_cur, k, inp->get_kq_mask(), kq_scale, il);
+    build_qwen35_headkv_calibration(q_cur, k, inp->get_kq_mask(), kq_scale, il);
+
+    const uint32_t baseline_window = kq_mask && kq_mask->type == GGML_TYPE_I32 ?
+        qwen35_kv_baseline_attention_window((uint32_t) k->ne[1]) : 0;
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, kq_scale, il, baseline_window);
     cb(cur, "kqv_out", il);
 
     if (inp->self_v_rot) {
@@ -3749,6 +4104,163 @@ ggml_tensor * llm_graph_context::build_attn(
     return cur;
 }
 
+void llm_graph_context::build_qwen35_kv_baseline_selection(
+        ggml_tensor * q_cur,
+        ggml_tensor * k_cache,
+        ggml_tensor * kq_mask,
+              float   kq_scale,
+                int   il) const {
+    if (!qwen35_kv_baseline_capture_active() || !qwen35_kv_baseline_layer_enabled(il)) {
+        return;
+    }
+
+    const uint32_t window = qwen35_kv_baseline_window();
+    const uint32_t prompt = qwen35_kv_baseline_prompt_tokens();
+    GGML_ASSERT(prompt > window);
+    GGML_ASSERT((uint32_t) n_tokens == window);
+    GGML_ASSERT(k_cache != nullptr && kq_mask != nullptr);
+    GGML_ASSERT(k_cache->ne[3] == 1);
+
+    const int64_t n_q  = hparams.n_head(il);
+    const int64_t n_kv = hparams.n_head_kv(il);
+    GGML_ASSERT(n_q > 0 && n_kv > 0 && n_q % n_kv == 0);
+    GGML_ASSERT((uint32_t) n_q == qwen35_kv_baseline_query_heads());
+    GGML_ASSERT(q_cur->ne[1] == n_q && q_cur->ne[2] == n_tokens);
+    GGML_ASSERT(k_cache->ne[1] == n_kv && k_cache->ne[2] >= prompt);
+
+    const int64_t old_tokens = prompt - window;
+    const int64_t n_rep = n_q/n_kv;
+    const int kernel = (int) qwen35_kv_baseline_kernel();
+    const int padding = kernel/2;
+    const auto mode = qwen35_kv_baseline_mode();
+
+    ggml_tensor * scores_all = nullptr;
+    for (int64_t kvh = 0; kvh < n_kv; ++kvh) {
+        ggml_tensor * q_h = ggml_view_3d(ctx0, q_cur,
+                q_cur->ne[0], n_rep, n_tokens,
+                q_cur->nb[1], q_cur->nb[2],
+                kvh*n_rep*q_cur->nb[1]);
+        ggml_tensor * k_h = ggml_view_4d(ctx0, k_cache,
+                k_cache->ne[0], 1, k_cache->ne[2], 1,
+                k_cache->nb[1], k_cache->nb[2], k_cache->nb[3],
+                kvh*k_cache->nb[1]);
+
+        ggml_tensor * q = ggml_permute(ctx0, q_h, 0, 2, 1, 3);
+        ggml_tensor * k = ggml_permute(ctx0, k_h, 0, 2, 1, 3);
+        ggml_tensor * probabilities = ggml_mul_mat(ctx0, k, q); // [n_kv, window, n_rep]
+        ggml_mul_mat_set_prec(probabilities, GGML_PREC_F32);
+        probabilities = ggml_soft_max_ext(ctx0, probabilities, kq_mask, kq_scale, hparams.f_max_alibi_bias);
+
+        ggml_tensor * old = ggml_view_3d(ctx0, probabilities,
+                old_tokens, window, n_rep,
+                probabilities->nb[1], probabilities->nb[2], 0);
+        ggml_tensor * query_major = ggml_cont(ctx0, ggml_permute(ctx0, old, 1, 0, 2, 3));
+        ggml_tensor * mean_over_window = ggml_mean(ctx0, query_major); // [1, old_tokens, n_rep]
+        ggml_tensor * per_query_head = ggml_cont_2d(ctx0,
+                ggml_permute(ctx0, mean_over_window, 1, 2, 0, 3), old_tokens, n_rep);
+
+        ggml_tensor * head_scores = per_query_head;
+        if (mode == qwen35_kv_baseline_kind::adakv) {
+            ggml_tensor * group_major = ggml_cont_2d(ctx0, ggml_transpose(ctx0, per_query_head), n_rep, old_tokens);
+            ggml_tensor * group_mean = ggml_mean(ctx0, group_major); // [1, old_tokens]
+            head_scores = ggml_cont_2d(ctx0, ggml_transpose(ctx0, group_mean), old_tokens, 1);
+        }
+
+        // POOL_2D with height kernel 1 is the CUDA implementation of the paper's
+        // one-dimensional max-pool over token positions.
+        ggml_tensor * pooled = ggml_pool_2d(ctx0, head_scores, GGML_OP_POOL_MAX,
+                kernel, 1, 1, 1, (float) padding, 0.0f);
+        GGML_ASSERT(pooled->ne[0] == old_tokens);
+        scores_all = scores_all ? ggml_concat(ctx0, scores_all, pooled, 1) : pooled;
+    }
+
+    GGML_ASSERT(scores_all != nullptr);
+    scores_all = ggml_cont(ctx0, scores_all);
+
+    if (mode == qwen35_kv_baseline_kind::adakv) {
+        GGML_ASSERT(scores_all->ne[1] == n_kv);
+        const int64_t base_old = std::min<int64_t>(old_tokens,
+                std::max<int64_t>(0, (int64_t) qwen35_kv_baseline_base_capacity() - window));
+        ggml_tensor * head_top = ggml_argsort_top_k(ctx0, scores_all, (int) old_tokens);
+        cb(head_top, "AdaKV_head_top", il);
+        ggml_build_forward_expand(gf, head_top);
+
+        ggml_tensor * flat = ggml_reshape_1d(ctx0, scores_all, old_tokens*n_kv);
+        ggml_tensor * global_top = ggml_argsort_top_k(ctx0, flat, (int) (base_old*n_kv));
+        cb(global_top, "AdaKV_global_top", il);
+        ggml_build_forward_expand(gf, global_top);
+    } else {
+        GGML_ASSERT(scores_all->ne[1] == n_q);
+        const uint32_t max_capacity = qwen35_kv_baseline_headkv_max_capacity(il, (uint32_t) old_tokens);
+        GGML_ASSERT(max_capacity > 0 && max_capacity <= (uint32_t) old_tokens);
+        ggml_tensor * head_top = ggml_argsort_top_k(ctx0, scores_all, (int) max_capacity);
+        cb(head_top, "HeadKV_head_top", il);
+        ggml_build_forward_expand(gf, head_top);
+    }
+}
+
+void llm_graph_context::build_qwen35_headkv_calibration(
+        ggml_tensor * q_cur,
+        ggml_tensor * k_cache,
+        ggml_tensor * kq_mask,
+              float   kq_scale,
+                int   il) const {
+    if (!qwen35_headkv_calibration_active() ||
+            !qwen35_kv_baseline_layer_enabled(il)) {
+        return;
+    }
+    const int64_t q_last = n_tokens - 1;
+    GGML_ASSERT(q_last >= 0 && ubatch.n_seq_id[q_last] == 1);
+    if (!qwen35_headkv_calibration_should_capture(
+                ubatch.seq_id[q_last][0], ubatch.pos[q_last])) {
+        return;
+    }
+
+    GGML_ASSERT(q_cur != nullptr && k_cache != nullptr && kq_mask != nullptr);
+    GGML_ASSERT(q_cur->ne[3] == 1 && k_cache->ne[3] == 1);
+    const int64_t n_q  = hparams.n_head(il);
+    const int64_t n_kv = hparams.n_head_kv(il);
+    GGML_ASSERT(n_q > 0 && n_kv > 0 && n_q % n_kv == 0);
+    const int64_t n_ctx = k_cache->ne[2];
+    const int64_t n_rep = n_q/n_kv;
+    GGML_ASSERT(kq_mask->ne[0] >= n_ctx && kq_mask->ne[1] >= n_tokens);
+
+    ggml_tensor * mask_last = ggml_view_2d(ctx0, kq_mask, n_ctx, 1,
+            kq_mask->nb[1], q_last*kq_mask->nb[1]);
+    // Flash attention stores its mask as F16, while calibration logits are F32.
+    // CUDA's broadcast add requires src1 strides to match the selected F32 type.
+    if (mask_last->type != GGML_TYPE_F32) {
+        mask_last = ggml_cast(ctx0, mask_last, GGML_TYPE_F32);
+    }
+    mask_last = ggml_cont(ctx0, mask_last);
+    ggml_tensor * scores_all = nullptr;
+    for (int64_t kvh = 0; kvh < n_kv; ++kvh) {
+        ggml_tensor * q_h = ggml_view_3d(ctx0, q_cur,
+                q_cur->ne[0], n_rep, 1,
+                q_cur->nb[1], q_cur->nb[2],
+                kvh*n_rep*q_cur->nb[1] + q_last*q_cur->nb[2]);
+        ggml_tensor * k_h = ggml_view_2d(ctx0, k_cache,
+                k_cache->ne[0], n_ctx,
+                k_cache->nb[2], kvh*k_cache->nb[1]);
+        ggml_tensor * scores = ggml_mul_mat(ctx0, k_h, q_h);
+        GGML_ASSERT(scores->type == GGML_TYPE_F32);
+        scores = ggml_scale(ctx0, scores, kq_scale);
+        scores = ggml_add(ctx0, scores, mask_last);
+        scores = ggml_soft_max(ctx0, scores);
+        scores_all = scores_all ? ggml_concat(ctx0, scores_all, scores, 1) : scores;
+    }
+
+    GGML_ASSERT(scores_all != nullptr && scores_all->ne[0] == n_ctx && scores_all->ne[1] == n_q);
+    const int top_k = std::min<int64_t>(qwen35_headkv_calibration_top_k(), n_ctx);
+    GGML_ASSERT(top_k > 0);
+    ggml_tensor * top_idx = ggml_argsort_top_k(ctx0, scores_all, top_k);
+    ggml_tensor * rows = ggml_reshape_3d(ctx0, scores_all, 1, n_ctx, n_q);
+    ggml_tensor * top_values = ggml_get_rows(ctx0, rows, top_idx);
+    ggml_format_name(top_idx, "HeadKV_calib_idx-%d", il);
+    ggml_format_name(top_values, "HeadKV_calib_val-%d", il);
+    ggml_build_forward_expand(gf, top_values);
+}
+
 ggml_tensor * llm_graph_context::build_attn(
         llm_graph_input_attn_kv_iswa * inp,
         ggml_tensor * wo,
@@ -3795,11 +4307,14 @@ ggml_tensor * llm_graph_context::build_attn(
 
     const auto * mctx_cur = is_swa ? mctx_iswa->get_swa() : mctx_iswa->get_base();
 
+    ggml_tensor * k_after = nullptr;
+
     // optionally store to KV cache
     if (k_cur) {
         const auto & k_idxs = is_swa ? inp->get_k_idxs_swa() : inp->get_k_idxs();
 
-        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
+        k_after = mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il);
+        ggml_build_forward_expand(gf, k_after);
     }
 
     if (v_cur) {
@@ -3808,13 +4323,25 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
     }
 
-    const auto & kq_mask = is_swa ? inp->get_kq_mask_swa() : inp->get_kq_mask();
+    ggml_tensor * kq_mask = is_swa ? inp->get_kq_mask_swa() : inp->get_kq_mask();
+    if (!is_swa) {
+        if (ggml_tensor * baseline_mask = inp->get_kq_mask_baseline_layer(il)) {
+            kq_mask = baseline_mask;
+        }
+    }
 
     ggml_tensor * q = q_cur;
-    ggml_tensor * k = mctx_cur->get_k(ctx0, il);
+    ggml_tensor * k_ref = mctx_cur->get_k(ctx0, il);
+    ggml_tensor * k = llm_graph_view_like_after_write(ctx0, k_after, k_ref);
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, kq_scale, il);
+    if (!is_swa) {
+        build_qwen35_kv_baseline_selection(q_cur, k, inp->get_kq_mask(), kq_scale, il);
+    }
+
+    const uint32_t baseline_window = kq_mask && kq_mask->type == GGML_TYPE_I32 ?
+        qwen35_kv_baseline_attention_window((uint32_t) k->ne[1]) : 0;
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, kq_scale, il, baseline_window);
     cb(cur, "kqv_out", il);
 
     if (v_rot) {
@@ -3910,6 +4437,27 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
         } else {
             inp->self_kq_mask_suffix = build_attn_inp_kq_mask_suffix(ctx0, mctx_cur->get_base(), ubatch, cparams);
             inp->self_kq_mask_suffix_cnv = cparams.flash_attn ? ggml_cast(ctx0, inp->self_kq_mask_suffix, GGML_TYPE_F16) : inp->self_kq_mask_suffix;
+        }
+
+        const auto baseline_mode = qwen35_kv_baseline_mode();
+        const bool adaptive_baseline =
+            baseline_mode == qwen35_kv_baseline_kind::adakv ||
+            baseline_mode == qwen35_kv_baseline_kind::headkv;
+        if (adaptive_baseline &&
+                qwen35_kv_baseline_selection_ready() &&
+                !qwen35_kv_baseline_physical_ready()) {
+            inp->self_kq_mask_baseline_layer.resize(hparams.n_layer, nullptr);
+            inp->self_kq_mask_baseline_layer_cnv.resize(hparams.n_layer, nullptr);
+            for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+                if (!qwen35_kv_baseline_layer_ready((int32_t) il)) {
+                    continue;
+                }
+                ggml_tensor * mask = build_attn_inp_kq_mask_baseline(
+                        ctx0, mctx_cur->get_base(), ubatch, cparams, hparams, (int32_t) il);
+                inp->self_kq_mask_baseline_layer[il] = mask;
+                inp->self_kq_mask_baseline_layer_cnv[il] = mask->type == GGML_TYPE_I32 ? mask :
+                    (cparams.flash_attn ? ggml_cast(ctx0, mask, GGML_TYPE_F16) : mask);
+            }
         }
     }
 
@@ -4094,8 +4642,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
                 inp->self_kq_mask_head_mem_local_idx.push_back(-1);
             }
             qwen35_push_head_kq_mask(
-                    ctx0, mctx_head, ubatch, cparams,
-                    mctx_cur->get_head_cache_window(i), skip_dense_mask,
+                    ctx0, mctx_cur, ubatch, cparams, skip_dense_mask,
                     "attn_inp_kq_mask_head", i, shared_head_masks,
                     inp->self_kq_mask_head, inp->self_kq_mask_head_cnv);
         }
@@ -4477,8 +5024,7 @@ llm_graph_input_mem_hybrid_iswa * llm_graph_context::build_inp_mem_hybrid_iswa()
                 inp_attn->self_kq_mask_head_mem_local_idx.push_back(-1);
             }
             qwen35_push_head_kq_mask(
-                    ctx0, ctx_head, ubatch, cparams,
-                    attn_ctx->get_head_cache_window(i), skip_dense_mask,
+                    ctx0, attn_ctx, ubatch, cparams, skip_dense_mask,
                     "attn_inp_kq_mask_hybrid_head", i, shared_head_masks,
                     inp_attn->self_kq_mask_head, inp_attn->self_kq_mask_head_cnv);
         }

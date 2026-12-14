@@ -1,0 +1,7 @@
+arm,kv_percent,ruler_items,ruler_percent,ruler_128k_items,ruler_128k_percent,locomo_correct,locomo_items,locomo_percent
+uniform,68.95,1200,94.96,200,69.750,1451,1540,94.22
+per_layer,89.45,1200,100.00,200,100.000,1453,1540,94.35
+binary,86.82,1200,100.00,200,100.000,1457,1540,94.61
+independent,71.39,1200,99.52,200,99.375,1456,1540,94.55
+seqcalib,68.95,1200,99.42,200,99.125,1459,1540,94.74
+seqcalib_64k,59.96,1200,94.21,200,67.375,1459,1540,94.74

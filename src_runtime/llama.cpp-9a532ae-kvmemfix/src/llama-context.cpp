@@ -7,11 +7,14 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-kv-cache.h"
+#include "llama-kv-cache-iswa.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid-iswa.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-ext.h"
 #include "llama.h"
+#include "qwen35-kv-baseline.h"
 
 #include <cinttypes>
 #include <cmath>
@@ -84,6 +87,13 @@ llama_context::llama_context(
 
     cparams.cb_eval           = params.cb_eval;
     cparams.cb_eval_user_data = params.cb_eval_user_data;
+    if (qwen35_kv_runtime_callback_enabled()) {
+        if (cparams.cb_eval != nullptr && cparams.cb_eval != qwen35_kv_baseline_cb_eval) {
+            throw std::runtime_error("QWEN35_KV_BASELINE cannot be combined with another graph eval callback");
+        }
+        cparams.cb_eval = qwen35_kv_baseline_cb_eval;
+        cparams.cb_eval_user_data = nullptr;
+    }
 
     cparams.ctx_type          = params.ctx_type;
 
@@ -238,6 +248,39 @@ llama_context::llama_context(
     if (cparams.n_ctx_seq > hparams.n_ctx_train) {
         LLAMA_LOG_WARN("%s: n_ctx_seq (%u) > n_ctx_train (%u) -- possible training context overflow\n",
                 __func__, cparams.n_ctx_seq, hparams.n_ctx_train);
+    }
+
+    if (qwen35_kv_baseline_enabled()) {
+        if (model.arch != LLM_ARCH_QWEN35) {
+            throw std::runtime_error("QWEN35_KV_BASELINE requires a Qwen3.5-family model");
+        }
+        const auto layers = qwen35_kv_baseline_active_layers();
+        if (layers.empty()) {
+            throw std::runtime_error("QWEN35_KV_BASELINE_LAYERS must select at least one attention layer");
+        }
+        const int32_t first_layer = layers.front();
+        if (first_layer < 0 || (uint32_t) first_layer >= hparams.n_layer ||
+                !hparams.has_kv((uint32_t) first_layer)) {
+            throw std::runtime_error("QWEN35_KV_BASELINE_LAYERS contains a non-attention layer");
+        }
+        const uint32_t n_q = hparams.n_head((uint32_t) first_layer);
+        const uint32_t n_kv = hparams.n_head_kv((uint32_t) first_layer);
+        for (const int32_t il : layers) {
+            if (il < 0 || (uint32_t) il >= hparams.n_layer ||
+                    !hparams.has_kv((uint32_t) il) ||
+                    hparams.n_head((uint32_t) il) != n_q ||
+                    hparams.n_head_kv((uint32_t) il) != n_kv) {
+                throw std::runtime_error(
+                        "QWEN35_KV_BASELINE_LAYERS does not match one consistent attention geometry");
+            }
+        }
+        qwen35_kv_baseline_configure_geometry(
+                model.name.c_str(), cparams.n_ctx, n_q, n_kv, hparams.n_layer);
+        if (qwen35_kv_baseline_query_specific_mask() &&
+                qwen35_kv_baseline_budget() > cparams.n_ctx) {
+            throw std::runtime_error(
+                    "StreamingLLM/DuoAttention sink + recent budget exceeds runtime context");
+        }
     }
 
     if (!hparams.vocab_only) {
@@ -1249,7 +1292,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
-    if (!graph_reuse_disable && res->can_reuse(gparams)) {
+    // The final Ada-KV/HeadKV observation window adds score and top-k nodes that
+    // are absent from an otherwise shape-identical prefill graph. Rebuild that
+    // one graph; generation graphs can still use the normal reuse path.
+    if (!graph_reuse_disable && !qwen35_kv_baseline_capture_active() &&
+            !qwen35_headkv_calibration_active() && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         // with pipeline parallelism, the previous graph_compute_async may still be running
@@ -3691,6 +3738,199 @@ int32_t llama_set_adapter_cvec(
 
 llama_memory_t llama_get_memory(const struct llama_context * ctx) {
     return ctx->get_memory();
+}
+
+bool llama_context::kv_baseline_compact() {
+    if (!qwen35_kv_baseline_physical_requested()) {
+        LLAMA_LOG_ERROR("%s: QWEN35_KV_BASELINE_PHYSICAL=0 is not valid for physical baseline measurements\n", __func__);
+        return false;
+    }
+
+    synchronize();
+    ggml_backend_sched_reset(sched.get());
+    gf_res_prev->reset();
+    gf_res_reserve->reset();
+
+    std::string error;
+    bool result = false;
+    try {
+        if (auto * hybrid = dynamic_cast<llama_memory_hybrid_iswa *>(memory.get())) {
+            result = hybrid->compact_kv_baseline(error);
+        } else if (auto * iswa = dynamic_cast<llama_kv_cache_iswa *>(memory.get())) {
+            result = iswa->compact_kv_baseline(error);
+        } else {
+            error = "context memory is not an iSWA KV implementation";
+        }
+    } catch (const std::exception & ex) {
+        error = ex.what();
+        result = false;
+    }
+
+    ggml_backend_sched_reset(sched.get());
+    gf_res_prev->reset();
+    gf_res_reserve->reset();
+    sched_need_reserve = true;
+    if (!result) {
+        LLAMA_LOG_ERROR("%s: physical KV compaction failed: %s\n", __func__, error.c_str());
+    }
+    return result;
+}
+
+bool llama_context::kv_baseline_prepare_fixed(
+        llama_seq_id seq_id,
+        uint32_t prompt_tokens) {
+    if (!qwen35_kv_baseline_fixed_policy() ||
+            !qwen35_kv_baseline_physical_requested()) {
+        return false;
+    }
+
+    qwen35_kv_baseline_prepare_prompt(seq_id, prompt_tokens);
+    std::string error;
+    bool result = false;
+    try {
+        if (auto * hybrid = dynamic_cast<llama_memory_hybrid_iswa *>(memory.get())) {
+            result = hybrid->prepare_fixed_kv_baseline(seq_id, error);
+        } else if (auto * iswa = dynamic_cast<llama_kv_cache_iswa *>(memory.get())) {
+            result = iswa->prepare_fixed_kv_baseline(seq_id, error);
+        } else {
+            error = "context memory is not an iSWA KV implementation";
+        }
+    } catch (const std::exception & ex) {
+        error = ex.what();
+        result = false;
+    }
+    if (!result) {
+        qwen35_kv_baseline_abort_prompt();
+        LLAMA_LOG_ERROR(
+                "%s: fixed physical KV preparation failed: %s\n",
+                __func__, error.c_str());
+    }
+    return result;
+}
+
+bool llama_context::kv_baseline_validate_restored(
+        llama_seq_id seq_id,
+        uint32_t prefix_tokens) {
+    if (!qwen35_kv_baseline_fixed_policy() ||
+            !qwen35_kv_baseline_physical_requested() ||
+            prefix_tokens == 0) {
+        return false;
+    }
+
+    std::string error;
+    bool result = false;
+    try {
+        if (auto * hybrid = dynamic_cast<llama_memory_hybrid_iswa *>(memory.get())) {
+            result = hybrid->validate_fixed_kv_baseline_restore(
+                seq_id, prefix_tokens, error);
+        } else if (auto * iswa = dynamic_cast<llama_kv_cache_iswa *>(memory.get())) {
+            result = iswa->validate_fixed_kv_baseline_restore(
+                seq_id, prefix_tokens, error);
+        } else {
+            error = "context memory is not an iSWA KV implementation";
+        }
+    } catch (const std::exception & ex) {
+        error = ex.what();
+        result = false;
+    }
+    if (!result) {
+        LLAMA_LOG_ERROR(
+                "%s: restored fixed physical KV validation failed: %s\n",
+                __func__, error.c_str());
+    }
+    return result;
+}
+
+bool llama_context::kv_baseline_reset() {
+    synchronize();
+    ggml_backend_sched_reset(sched.get());
+    gf_res_prev->reset();
+    gf_res_reserve->reset();
+
+    std::string error;
+    bool result = false;
+    try {
+        if (auto * hybrid = dynamic_cast<llama_memory_hybrid_iswa *>(memory.get())) {
+            result = hybrid->reset_kv_baseline(error);
+        } else if (auto * iswa = dynamic_cast<llama_kv_cache_iswa *>(memory.get())) {
+            result = iswa->reset_kv_baseline(error);
+        } else {
+            error = "context memory is not an iSWA KV implementation";
+        }
+    } catch (const std::exception & ex) {
+        error = ex.what();
+        result = false;
+    }
+
+    ggml_backend_sched_reset(sched.get());
+    gf_res_prev->reset();
+    gf_res_reserve->reset();
+    sched_need_reserve = true;
+    if (result) {
+        qwen35_kv_baseline_clear();
+    } else {
+        LLAMA_LOG_ERROR("%s: physical KV reset failed: %s\n", __func__, error.c_str());
+    }
+    return result;
+}
+
+bool llama_kv_baseline_enabled() {
+    return qwen35_kv_baseline_enabled();
+}
+
+bool llama_kv_baseline_fixed_policy() {
+    return qwen35_kv_baseline_fixed_policy();
+}
+
+int32_t llama_kv_baseline_window() {
+    return (int32_t) qwen35_kv_baseline_window();
+}
+
+void llama_kv_baseline_prepare_prompt(llama_seq_id seq_id, uint32_t prompt_tokens) {
+    qwen35_kv_baseline_prepare_prompt(seq_id, prompt_tokens);
+}
+
+bool llama_kv_baseline_prepare_fixed(
+        llama_context * ctx,
+        llama_seq_id seq_id,
+        uint32_t prompt_tokens) {
+    return ctx && ctx->kv_baseline_prepare_fixed(seq_id, prompt_tokens);
+}
+
+bool llama_kv_baseline_validate_restored(
+        llama_context * ctx,
+        llama_seq_id seq_id,
+        uint32_t prefix_tokens) {
+    return ctx &&
+        ctx->kv_baseline_validate_restored(seq_id, prefix_tokens);
+}
+
+bool llama_kv_baseline_finish_prompt() {
+    return qwen35_kv_baseline_finish_prompt();
+}
+
+bool llama_kv_baseline_compact(llama_context * ctx) {
+    return ctx && ctx->kv_baseline_compact();
+}
+
+bool llama_kv_baseline_reset(llama_context * ctx) {
+    return ctx && ctx->kv_baseline_reset();
+}
+
+void llama_kv_baseline_abort_prompt() {
+    qwen35_kv_baseline_abort_prompt();
+}
+
+bool llama_headkv_calibration_enabled() {
+    return qwen35_headkv_calibration_enabled();
+}
+
+bool llama_headkv_calibration_prepare(llama_seq_id seq_id, uint32_t prompt_tokens) {
+    return qwen35_headkv_calibration_prepare(seq_id, prompt_tokens);
+}
+
+void llama_headkv_calibration_abort() {
+    qwen35_headkv_calibration_abort();
 }
 
 void llama_memory_clear(llama_memory_t mem, bool data) {

@@ -13,6 +13,7 @@
 #include "llama-memory-hybrid.h"
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
+#include "qwen35-kv-baseline.h"
 
 #include "models/models.h"
 
@@ -23,6 +24,7 @@
 #include <cassert>
 #include <cfloat>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <cmath>
 #include <functional>
@@ -1925,6 +1927,16 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
 
 llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
     llama_memory_i * res;
+    const char * qwen35_headwise_env_global =
+        std::getenv("QWEN35_PER_KV_HEADWISE");
+    const char * qwen35_windows_by_layer_env_global =
+        std::getenv("QWEN35_PER_KV_WINDOWS_BY_LAYER");
+    const bool qwen35_headwise_requested =
+        qwen35_headwise_env_global &&
+        *qwen35_headwise_env_global &&
+        std::atoi(qwen35_headwise_env_global) != 0 &&
+        qwen35_windows_by_layer_env_global &&
+        *qwen35_windows_by_layer_env_global;
 
     switch (arch) {
         // Models that need specific instantiation should be handled in the
@@ -1991,7 +2003,26 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         };
                     }
 
-                    if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
+                    const bool force_qwen35_headwise_iswa =
+                        arch == LLM_ARCH_QWEN35 &&
+                        qwen35_headwise_requested;
+                    const bool force_qwen35_physical_iswa =
+                        arch == LLM_ARCH_QWEN35 &&
+                        qwen35_kv_baseline_physical_requested();
+                    if (force_qwen35_headwise_iswa) {
+                        LLAMA_LOG_INFO(
+                                "%s: forcing hybrid-iSWA memory topology for explicit Qwen HeadWiseKV policy\n",
+                                __func__);
+                    }
+                    if (force_qwen35_physical_iswa) {
+                        LLAMA_LOG_INFO(
+                                "%s: forcing hybrid-iSWA memory topology for physical Qwen KV baseline\n",
+                                __func__);
+                    }
+                    if (
+                            hparams.swa_type != LLAMA_SWA_TYPE_NONE ||
+                            force_qwen35_headwise_iswa ||
+                            force_qwen35_physical_iswa) {
                         // Use hybrid-iswa for hybrid models with SWA
                         res = new llama_memory_hybrid_iswa(
                             /* model             */ *this,

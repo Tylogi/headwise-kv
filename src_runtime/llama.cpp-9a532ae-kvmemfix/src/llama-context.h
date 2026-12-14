@@ -74,6 +74,10 @@ struct llama_context {
 
     // return true if the memory was updated
     bool memory_update(bool optimize);
+    bool kv_baseline_compact();
+    bool kv_baseline_prepare_fixed(llama_seq_id seq_id, uint32_t prompt_tokens);
+    bool kv_baseline_validate_restored(llama_seq_id seq_id, uint32_t prefix_tokens);
+    bool kv_baseline_reset();
 
     enum llama_pooling_type pooling_type() const;
 

@@ -31,6 +31,7 @@ struct gdn_trace_sample_spec {
     std::map<int, std::set<int>> full_pos_by_layer;
     std::map<std::string, std::set<int>> cand_pos_by_layer_kv;
     std::map<std::string, int> occurrence_by_event;
+    std::map<std::string, int> row_offset_by_event;
 };
 
 struct gdn_trace_state {
@@ -280,7 +281,45 @@ static int next_occurrence(gdn_trace_state & st, int layer, const std::string & 
     return count++;
 }
 
-static void dump_tensor_sampled(gdn_trace_state & st, ggml_tensor * t, const std::string & base, int layer, int occurrence) {
+static int next_row_offset(gdn_trace_state & st, int layer, const std::string & base, int rows) {
+    const std::string key = occurrence_key(st.chunk, st.batch, layer, base);
+    int & offset = st.sample.row_offset_by_event[key];
+    const int current = offset;
+    offset += rows;
+    return current;
+}
+
+static bool parse_calib_kv_head(const std::string & base, int & kvh) {
+    static const std::string full_pfx = "attn_pregate_per_kv_full_kv";
+    static const std::string w_pfx    = "attn_pregate_per_kv_w";
+    const char * value = nullptr;
+    if (base.rfind(full_pfx, 0) == 0) {
+        value = base.c_str() + full_pfx.size();
+    } else if (base.rfind(w_pfx, 0) == 0) {
+        const size_t kvpos = base.find("_kv", w_pfx.size());
+        if (kvpos != std::string::npos) {
+            value = base.c_str() + kvpos + 3;
+        }
+    }
+    if (value == nullptr) {
+        return false;
+    }
+    char * end = nullptr;
+    const long parsed = std::strtol(value, &end, 10);
+    if (!end || *end != '\0' || parsed < 0) {
+        return false;
+    }
+    kvh = (int) parsed;
+    return true;
+}
+
+static void dump_tensor_sampled(
+        gdn_trace_state & st,
+             ggml_tensor * t,
+      const std::string & base,
+                    int   layer,
+                    int   occurrence,
+                    int   batch_row_offset) {
     if (ggml_is_quantized(t->type)) {
         return;
     }
@@ -302,30 +341,11 @@ static void dump_tensor_sampled(gdn_trace_state & st, ggml_tensor * t, const std
             wanted = &it->second;
         }
     } else {
-        // Calibration per-head outputs all use the full-reference sample
-        // positions for this layer. Parse the KV-head id from the tensor name
-        // so the metadata remains compatible with the offline calibrator.
-        static const std::string full_pfx = "attn_pregate_per_kv_full_kv";
-        static const std::string w_pfx    = "attn_pregate_per_kv_w";
-        bool is_calib_head = false;
-        if (base.rfind(full_pfx, 0) == 0) {
-            is_calib_head = true;
-            char * end = nullptr;
-            long v = std::strtol(base.c_str() + full_pfx.size(), &end, 10);
-            if (end && *end == '\0' && v >= 0) {
-                kvh = (int) v;
-            }
-        } else if (base.rfind(w_pfx, 0) == 0) {
-            const size_t kvpos = base.find("_kv", w_pfx.size());
-            if (kvpos != std::string::npos) {
-                is_calib_head = true;
-                char * end = nullptr;
-                long v = std::strtol(base.c_str() + kvpos + 3, &end, 10);
-                if (end && *end == '\0' && v >= 0) {
-                    kvh = (int) v;
-                }
-            }
-        }
+        // Calibration per-head outputs: attn_pregate_per_kv_full_kv{h} and
+        // attn_pregate_per_kv_w{w}_kv{h}. They all live on the same tokens as
+        // attn_pregate, so reuse the full sample positions for this layer and
+        // parse the kv-head index out of the name for the meta record.
+        const bool is_calib_head = parse_calib_kv_head(base, kvh);
         if (is_calib_head) {
             auto it = st.sample.full_pos_by_layer.find(layer);
             if (it != st.sample.full_pos_by_layer.end()) {
@@ -335,12 +355,12 @@ static void dump_tensor_sampled(gdn_trace_state & st, ggml_tensor * t, const std
             dump_tensor(st, t, base, layer);
             return;
         }
-    }
-    if (wanted == nullptr || wanted->empty()) {
-        return;
+        if (wanted == nullptr || wanted->empty()) {
+            return;
+        }
     }
 
-    const int batch_start = st.batch * st.n_batch;
+    const int batch_start = st.batch * st.n_batch + batch_row_offset;
     std::vector<int> rel_rows;
     std::vector<int> abs_positions;
     for (int64_t i1 = 0; i1 < t->ne[1]; ++i1) {
@@ -420,6 +440,12 @@ static bool gdn_trace_cb_eval(ggml_tensor * t, bool ask, void * user_data) {
     if (!parse_layer_name(t->name, base, layer)) {
         return runtime_res;
     }
+    // Qwen calls the concatenated output attn_pregate. The offline
+    // calibrator requests the full-history reference under its original name.
+    if (!st->sample.enabled && base == "attn_pregate" &&
+            st->names.count("attn_pregate_full") && !st->names.count(base)) {
+        base = "attn_pregate_full";
+    }
     const bool want = st->names.find(base) != st->names.end() &&
         (st->layers.empty() || st->layers.find(layer) != st->layers.end());
     if (ask) {
@@ -427,11 +453,18 @@ static bool gdn_trace_cb_eval(ggml_tensor * t, bool ask, void * user_data) {
     }
     if (want) {
         int occurrence = -1;
+        int batch_row_offset = 0;
         if (st->sample.enabled && base == "attn_pregate_per_kv_swa") {
             occurrence = next_occurrence(*st, layer, base);
+        } else if (st->sample.enabled) {
+            int kvh = -1;
+            if (parse_calib_kv_head(base, kvh)) {
+                occurrence = next_occurrence(*st, layer, base);
+                batch_row_offset = next_row_offset(*st, layer, base, (int) t->ne[1]);
+            }
         }
         if (st->sample.enabled) {
-            dump_tensor_sampled(*st, t, base, layer, occurrence);
+            dump_tensor_sampled(*st, t, base, layer, occurrence, batch_row_offset);
         } else {
             dump_tensor(*st, t, base, layer);
         }

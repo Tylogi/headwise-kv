@@ -2448,6 +2448,13 @@ extern "C" {
             struct ggml_tensor * a,
             enum ggml_prec       prec);
 
+    // Use a compact I32 descriptor in src[3]: [key positions, query positions].
+    // A negative position marks an unused KV slot. Currently used by causal
+    // sliding-window Flash Attention.
+    GGML_API void ggml_flash_attn_ext_set_window(
+            struct ggml_tensor * a,
+            int32_t              window);
+
     GGML_API enum ggml_prec ggml_flash_attn_ext_get_prec(
             const struct ggml_tensor * a);
 

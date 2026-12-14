@@ -1,0 +1,13 @@
+run,domain,tasks,trials,episodes,successes,percent
+qwen36_27b_q4_baseline,airline,50,4,200,154,77.00
+qwen36_27b_q4_baseline,retail,114,4,456,374,82.02
+qwen36_27b_q4_adakv,airline,50,4,200,147,73.50
+qwen36_27b_q4_adakv,retail,114,4,456,359,78.73
+qwen36_27b_q4_headkv_r2,airline,50,4,200,141,70.50
+qwen36_27b_q4_headkv_r2,retail,114,4,456,362,79.39
+qwen36_27b_q4_streamingllm,airline,50,3,150,109,72.67
+qwen36_27b_q4_streamingllm,retail,114,3,342,277,80.99
+qwen36_27b_q4_duoattention,airline,50,3,150,106,70.67
+qwen36_27b_q4_duoattention,retail,114,3,342,281,82.16
+qwen36_27b_q4_headwisekv,airline,50,4,200,159,79.50
+qwen36_27b_q4_headwisekv,retail,114,4,456,375,82.24

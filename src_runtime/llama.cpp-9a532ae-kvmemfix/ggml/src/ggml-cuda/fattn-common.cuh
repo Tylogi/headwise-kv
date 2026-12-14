@@ -10,6 +10,28 @@
 #define HALF_MAX_HALF         __float2half(65504.0f/2) // Use neg. of this instead of -INFINITY to initialize KQ max vals to avoid NaN upon subtraction.
 #define SOFTMAX_FTZ_THRESHOLD -20.0f                   // Softmax exp. of values smaller than this are flushed to zero to avoid NaNs.
 
+static constexpr int FATTN_MASK_BITSET_STRIDE_BASE = 0x20000000;
+static constexpr int FATTN_MASK_QUERY_BITSET_STRIDE_BASE = 0x50000000;
+static constexpr int FATTN_MASK_QUERY_BITSET_WINDOW_FLAG = 0x10000000;
+static constexpr int FATTN_MASK_BITSET_WINDOW_FLAG = 0x40000000;
+
+static constexpr __host__ __device__ bool fattn_mask_is_bitset_stride(int32_t stride) {
+    return stride <= -FATTN_MASK_BITSET_STRIDE_BASE;
+}
+
+static constexpr __host__ __device__ bool fattn_mask_is_query_bitset_stride(int32_t stride) {
+    return stride <= -FATTN_MASK_QUERY_BITSET_STRIDE_BASE;
+}
+
+static_assert(FATTN_MASK_QUERY_BITSET_STRIDE_BASE > FATTN_MASK_BITSET_STRIDE_BASE);
+static_assert(fattn_mask_is_bitset_stride(
+        -(FATTN_MASK_QUERY_BITSET_STRIDE_BASE + 1)));
+static_assert(fattn_mask_is_query_bitset_stride(
+        -(FATTN_MASK_QUERY_BITSET_STRIDE_BASE + 1)));
+static_assert(
+        (FATTN_MASK_BITSET_WINDOW_FLAG | FATTN_MASK_QUERY_BITSET_WINDOW_FLAG) ==
+        FATTN_MASK_QUERY_BITSET_STRIDE_BASE);
+
 // log(2) = 0.6931, by adding this to the KQ maximum used for the softmax the numerical range representable
 //     by the VKQ accumulators is effectively being shifted up by a factor of 2.
 // This reduces issues with numerical overflow but also causes larger values to be flushed to zero.
@@ -969,7 +991,23 @@ void launch_fattn(
     GGML_ASSERT(K->nb[0] == ggml_element_size(K));
     GGML_ASSERT(V->nb[0] == ggml_element_size(V));
 
-    GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16);
+    GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_I32);
+
+    const bool windowed_mask = mask && mask->type == GGML_TYPE_I32;
+    const int32_t attn_window = windowed_mask ? ggml_get_op_params_i32(dst, 4) : 0;
+    const bool bitset_mask = windowed_mask && (attn_window & FATTN_MASK_BITSET_WINDOW_FLAG) != 0;
+    const bool query_bitset_mask =
+        bitset_mask && (attn_window & FATTN_MASK_QUERY_BITSET_WINDOW_FLAG) != 0;
+    const int32_t position_window = attn_window &
+        ~(FATTN_MASK_BITSET_WINDOW_FLAG | FATTN_MASK_QUERY_BITSET_WINDOW_FLAG);
+    const int32_t bitset_words = !bitset_mask ? 0 :
+        (query_bitset_mask ? position_window : (int32_t) (mask->ne[0] - Q->ne[1]));
+    GGML_ASSERT(!windowed_mask || position_window > 0);
+    GGML_ASSERT(!windowed_mask || bitset_mask || mask->ne[0] >= K->ne[1] + Q->ne[1]);
+    GGML_ASSERT(!bitset_mask || (bitset_words >= (K->ne[1] + 31)/32 &&
+        (mask->ne[2] == Q->ne[2] || mask->ne[2] == K->ne[2]) && mask->ne[3] == Q->ne[3]));
+    GGML_ASSERT(!query_bitset_mask ||
+        mask->ne[0] >= (int64_t) bitset_words*Q->ne[1] + Q->ne[1]);
 
     ggml_cuda_pool & pool = ctx.pool();
     cudaStream_t main_stream = ctx.stream();
@@ -1063,8 +1101,9 @@ void launch_fattn(
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths.
-    const bool suffix_mask = mask && (mask->nb[1] / (int64_t) sizeof(half)) < K->ne[1];
-    if (mask && !suffix_mask && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1)) {
+    const bool suffix_mask = mask && !windowed_mask &&
+        mask->nb[1] / sizeof(half) < (size_t) K->ne[1];
+    if (mask && !windowed_mask && !suffix_mask && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1)) {
         const int s31 = mask->nb[1] / sizeof(half2);
         const int s33 = mask->nb[3] / sizeof(half2);
 
@@ -1190,7 +1229,10 @@ void launch_fattn(
         Q->ne[0], ne01,     Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3],
         K->ne[0], K->ne[1], K->ne[2], K->ne[3], nb11, nb12, nb13,
         nb21, nb22, nb23,
-        mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
+        query_bitset_mask ? -(FATTN_MASK_QUERY_BITSET_STRIDE_BASE + bitset_words) :
+        bitset_mask ? -(FATTN_MASK_BITSET_STRIDE_BASE + bitset_words) :
+            (windowed_mask ? -position_window : (mask ? mask->ne[1] : 0)),
+        mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
         mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0
     );
     CUDA_CHECK(cudaGetLastError());

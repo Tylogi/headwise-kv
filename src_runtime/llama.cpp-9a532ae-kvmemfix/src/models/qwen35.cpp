@@ -1,6 +1,8 @@
 #include "models.h"
+#include "qwen35-calibration.h"
 #include "../llama-kv-cache.h"
 #include "../llama-memory-hybrid-iswa.h"
+#include "../qwen35-kv-baseline.h"
 #include "llama-memory-recurrent.h"
 
 #include <algorithm>
@@ -46,45 +48,6 @@ static std::vector<uint32_t> qwen35_parse_calib_kv_windows() {
     return qwen35_parse_per_kv_windows_env("QWEN35_CALIB_KV_WINDOWS");
 }
 
-// Optional allow-list of layers that run the calibration branch when
-// QWEN35_CALIB_KV_WINDOWS is set. Empty/unset preserves the legacy behavior
-// and calibrates every eligible layer. Restricting the branch to the current
-// layer lets lower, already-decided layers execute their deployment windows,
-// so their perturbations propagate into the trace used by higher layers.
-static std::set<int> qwen35_parse_calib_kv_layers() {
-    std::set<int> out;
-    const char * env = std::getenv("QWEN35_CALIB_KV_LAYERS");
-    if (!env || !*env) {
-        return out;
-    }
-    std::stringstream ss(env);
-    std::string item;
-    while (std::getline(ss, item, ',')) {
-        item.erase(std::remove_if(item.begin(), item.end(), [](unsigned char c) { return std::isspace(c) != 0; }), item.end());
-        if (item.empty()) {
-            continue;
-        }
-        char * end = nullptr;
-        const long v = std::strtol(item.c_str(), &end, 10);
-        if (end && *end == '\0' && v >= 0) {
-            out.insert((int) v);
-        }
-    }
-    return out;
-}
-
-static bool qwen35_calib_layer_enabled(int il) {
-    const char * env = std::getenv("QWEN35_CALIB_KV_WINDOWS");
-    if (!env || !*env) {
-        return false;
-    }
-    const auto layers = qwen35_parse_calib_kv_layers();
-    if (layers.empty()) {
-        return true;
-    }
-    return layers.find(il) != layers.end();
-}
-
 static std::map<int, std::vector<uint32_t>> qwen35_parse_per_kv_windows_by_layer() {
     std::map<int, std::vector<uint32_t>> by_layer;
     const char * env = std::getenv("QWEN35_PER_KV_WINDOWS_BY_LAYER");
@@ -115,6 +78,17 @@ static std::map<int, std::vector<uint32_t>> qwen35_parse_per_kv_windows_by_layer
 }
 
 static std::vector<uint32_t> qwen35_get_per_kv_windows_for_layer(int il, int64_t n_head_kv) {
+    if (qwen35_kv_baseline_fixed_policy() &&
+            qwen35_kv_baseline_physical_requested() &&
+            qwen35_kv_baseline_layer_enabled(il)) {
+        std::vector<uint32_t> windows((size_t) n_head_kv);
+        for (int64_t kvh = 0; kvh < n_head_kv; ++kvh) {
+            windows[(size_t) kvh] =
+                qwen35_kv_baseline_kv_head_requires_full(il, (uint32_t) kvh) ?
+                    0 : qwen35_kv_baseline_recent_size();
+        }
+        return windows;
+    }
     const auto by_layer = qwen35_parse_per_kv_windows_by_layer();
     const auto it = by_layer.find(il);
     if (it != by_layer.end()) {
@@ -473,7 +447,8 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
 
     llm_graph_input_mem_hybrid *      inp      = nullptr;
     llm_graph_input_mem_hybrid_iswa * inp_iswa = nullptr;
-    if (hparams.swa_type == LLAMA_SWA_TYPE_STANDARD) {
+    if (hparams.swa_type == LLAMA_SWA_TYPE_STANDARD ||
+            qwen35_kv_baseline_physical_requested()) {
         inp_iswa = build_inp_mem_hybrid_iswa();
     } else {
         inp = build_inp_mem_hybrid();
@@ -686,8 +661,16 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
         ggml_tensor *                  inp_pos,
         int *                          sections,
         int                            il) {
-    // Layers outside QWEN35_CALIB_KV_LAYERS fall through to the deployment
-    // branch and therefore run with their selected per-KV-head windows.
+    if ((qwen35_kv_baseline_fixed_policy() &&
+            qwen35_kv_baseline_physical_requested() &&
+            qwen35_kv_baseline_layer_enabled(il)) ||
+            (qwen35_kv_baseline_physical_ready() &&
+             qwen35_kv_baseline_layer_ready(il))) {
+        return build_layer_attn_per_kv_window(inp, cur, inp_pos, sections, il);
+    }
+    // calib branch only runs for layers allowed by QWEN35_CALIB_KV_LAYERS
+    // (empty/unset = all layers, legacy behavior). All other layers fall through
+    // to the deploy branch and run with their chosen per-KV-head windows.
     if (qwen35_calib_layer_enabled(il)) {
         return build_layer_attn_calib_per_kv_window(inp, cur, inp_pos, sections, il);
     }
@@ -767,18 +750,29 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_calib_per_kv_window(
     const auto * mctx_iswa = inp->mctx;
     const auto * mctx_base = mctx_iswa->get_base();
     const auto * mctx_swa0 = mctx_iswa->get_swa();
+    const std::vector<uint32_t> extra_windows_global = qwen35_collect_extra_windows(hparams.n_swa);
 
     ggml_build_forward_expand(gf, mctx_base->cpy_k(ctx0, Kcur, inp->get_k_idxs(), il));
     ggml_build_forward_expand(gf, mctx_base->cpy_v(ctx0, Vcur, inp->get_v_idxs(), il));
-    ggml_build_forward_expand(gf, mctx_swa0->cpy_k(ctx0, Kcur, inp->get_k_idxs_swa(), il));
-    ggml_build_forward_expand(gf, mctx_swa0->cpy_v(ctx0, Vcur, inp->get_v_idxs_swa(), il));
-    for (size_t i = 0; i < mctx_iswa->get_swa_extra_count(); ++i) {
-        const auto * mctx_extra = mctx_iswa->get_swa_extra(i);
-        ggml_build_forward_expand(gf, mctx_extra->cpy_k(ctx0, Kcur, inp->get_k_idxs_swa_extra(i), il));
-        ggml_build_forward_expand(gf, mctx_extra->cpy_v(ctx0, Vcur, inp->get_v_idxs_swa_extra(i), il));
+    if (std::find(calib_windows.begin(), calib_windows.end(), hparams.n_swa) != calib_windows.end()) {
+        ggml_build_forward_expand(gf, mctx_swa0->cpy_k(ctx0, Kcur, inp->get_k_idxs_swa(), il));
+        ggml_build_forward_expand(gf, mctx_swa0->cpy_v(ctx0, Vcur, inp->get_v_idxs_swa(), il));
     }
-
-    const std::vector<uint32_t> extra_windows_global = qwen35_collect_extra_windows(hparams.n_swa);
+    std::vector<uint32_t> calib_extra_windows;
+    for (const uint32_t window : calib_windows) {
+        if (window > 0 && window != hparams.n_swa &&
+                std::find(calib_extra_windows.begin(), calib_extra_windows.end(), window) == calib_extra_windows.end()) {
+            calib_extra_windows.push_back(window);
+        }
+    }
+    for (const uint32_t window : calib_extra_windows) {
+        const auto it = std::find(extra_windows_global.begin(), extra_windows_global.end(), window);
+        GGML_ASSERT(it != extra_windows_global.end());
+        const size_t idx = (size_t) std::distance(extra_windows_global.begin(), it);
+        const auto * mctx_extra = mctx_iswa->get_swa_extra(idx);
+        ggml_build_forward_expand(gf, mctx_extra->cpy_k(ctx0, Kcur, inp->get_k_idxs_swa_extra(idx), il));
+        ggml_build_forward_expand(gf, mctx_extra->cpy_v(ctx0, Vcur, inp->get_v_idxs_swa_extra(idx), il));
+    }
 
     const auto pick_cache = [&](uint32_t window, const llama_kv_cache_context *& mctx_cur, ggml_tensor *& kq_mask) {
         if (window == 0) {
@@ -1162,11 +1156,12 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_per_kv_window(
         }
     }
 
-    for (int64_t kvh = 0; kvh < n_head_kv; ++kvh) {
+    for (int64_t kvh = 0; kvh < n_head_kv;) {
         const uint32_t window = windows[kvh];
         const llama_kv_cache_context * mctx_cur = nullptr;
         ggml_tensor * kq_mask = nullptr;
         size_t head_cache_idx = 0;
+        int64_t kvh_count = 1;
         const bool use_head_cache = headwise_cache;
         if (use_head_cache) {
             int idx = -1;
@@ -1174,10 +1169,19 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_per_kv_window(
                 idx = mctx_iswa->find_head_memory_cache(window, (uint32_t) kvh, il);
             }
             if (idx < 0) {
-                idx = mctx_iswa->find_head_cache(window, (uint32_t) kvh);
+                idx = mem_graph ?
+                    mctx_iswa->find_head_cache(window, (uint32_t) kvh) :
+                    mctx_iswa->find_head_cache(il, window, (uint32_t) kvh);
             }
             GGML_ASSERT(idx >= 0);
             head_cache_idx = (size_t) idx;
+            if (!mem_graph) {
+                const int32_t cache_layer = mctx_iswa->get_head_cache_layer(head_cache_idx);
+                GGML_ASSERT(cache_layer < 0 || cache_layer == il);
+                GGML_ASSERT(mctx_iswa->get_head_cache_kvh(head_cache_idx) == (uint32_t) kvh);
+                kvh_count = mctx_iswa->get_head_cache_kvh_count(head_cache_idx);
+                GGML_ASSERT(kvh + kvh_count <= n_head_kv);
+            }
             mctx_cur = mctx_iswa->get_head_cache(head_cache_idx);
             kq_mask = (mem_graph && window > 0 && qwen35_kv_mem_layer_masks_enabled()) ?
                 inp->get_kq_mask_head_layer(il, head_cache_idx) :
@@ -1197,7 +1201,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_per_kv_window(
         }
 
         ggml_tensor * q_h = ggml_view_3d(ctx0, Qcur,
-                n_embd_head, n_rep, n_tokens,
+                n_embd_head, n_rep*kvh_count, n_tokens,
                 Qcur->nb[1], Qcur->nb[2],
                 kvh*n_rep*Qcur->nb[1]);
 
@@ -1207,11 +1211,11 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_per_kv_window(
 
         if (use_head_cache) {
             ggml_tensor * k_cur_h = ggml_view_3d(ctx0, Kcur,
-                    n_embd_head, 1, n_tokens,
+                    n_embd_head, kvh_count, n_tokens,
                     Kcur->nb[1], Kcur->nb[2],
                     kvh*Kcur->nb[1]);
             ggml_tensor * v_cur_h = ggml_view_3d(ctx0, Vcur,
-                    n_embd_head, 1, n_tokens,
+                    n_embd_head, kvh_count, n_tokens,
                     Vcur->nb[1], Vcur->nb[2],
                     kvh*Vcur->nb[1]);
 
@@ -1383,11 +1387,19 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_per_kv_window(
                     kvh*Vcache->nb[1]);
         }
 
-        ggml_tensor * attn_h = attn_h_direct ? attn_h_direct : build_attn_mha(q_h, k_h, v_h, nullptr, kq_mask, nullptr, nullptr, kq_scale, il);
+        const uint32_t attn_window =
+            kq_mask && kq_mask->type == GGML_TYPE_I32 &&
+            (qwen35_kv_baseline_physical_ready() ||
+             qwen35_kv_baseline_fixed_policy()) ?
+            qwen35_kv_baseline_attention_window(
+                (uint32_t) mctx_cur->get_size()) : window;
+        ggml_tensor * attn_h = attn_h_direct ? attn_h_direct :
+            build_attn_mha(q_h, k_h, v_h, nullptr, kq_mask, nullptr, nullptr, kq_scale, il, attn_window);
         cb(attn_h, "attn_pregate_per_kv_swa", il);
         attn = attn ? ggml_concat(ctx0, attn, attn_h, 0) : attn_h;
+        kvh += kvh_count;
     }
-    cb(attn, "attn_pregate_full", il);
+    cb(attn, "attn_pregate", il);
 
     ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
     cb(gate_sigmoid, "gate_sigmoid", il);
@@ -1695,7 +1707,13 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llama_model & model, const llm_gr
     res->add_input(std::move(inp));
 
     ggml_tensor * inp_pos = build_inp_pos();
-    auto * inp_attn       = build_attn_inp_kv();
+    llm_graph_input_attn_kv *      inp_attn      = nullptr;
+    llm_graph_input_attn_kv_iswa * inp_attn_iswa = nullptr;
+    if (hparams.swa_type == LLAMA_SWA_TYPE_STANDARD) {
+        inp_attn_iswa = build_attn_inp_kv_iswa();
+    } else {
+        inp_attn = build_attn_inp_kv();
+    }
 
     ggml_tensor * h_norm = build_norm(h_input, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
     cb(h_norm, "mtp_hnorm", il);
@@ -1752,9 +1770,15 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llama_model & model, const llm_gr
     const float kq_scale = hparams.f_attention_scale == 0.0f
             ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
-    cur = build_attn(inp_attn,
-            nullptr, nullptr, nullptr,
-            Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+    if (inp_attn_iswa) {
+        cur = build_attn(inp_attn_iswa,
+                nullptr, nullptr, nullptr,
+                Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+    } else {
+        cur = build_attn(inp_attn,
+                nullptr, nullptr, nullptr,
+                Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+    }
     cb(cur, "mtp_attn_pregate", il);
 
     cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate));

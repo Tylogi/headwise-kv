@@ -1,4 +1,5 @@
 #include "models.h"
+#include "qwen35-calibration.h"
 #include "../llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
 
@@ -507,10 +508,8 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn(
         ggml_tensor *                  inp_pos,
         int *                          sections,
         int                            il) {
-    if (const char * env = std::getenv("QWEN35_CALIB_KV_WINDOWS")) {
-        if (*env) {
-            return build_layer_attn_calib_per_kv_window(inp, cur, inp_pos, sections, il);
-        }
+    if (qwen35_calib_layer_enabled(il)) {
+        return build_layer_attn_calib_per_kv_window(inp, cur, inp_pos, sections, il);
     }
     if (const char * env = std::getenv("QWEN35_PER_KV_WINDOWS_BY_LAYER")) {
         if (*env) {

@@ -1,0 +1,35 @@
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Native build outputs
+src_runtime/**/build/
+src_runtime/**/build-*/
+*.exe
+*.dll
+*.lib
+*.obj
+*.pdb
+
+# Calibration traces
+*.f32
+
+# Runtime artifacts
+*.log
+*.pid
+*.tmp
+*.part
+core
+core.*
+
+# Local editor and OS files
+.DS_Store
+.idea/
+.vscode/
+
+# Local experiment outputs
+.venv/
+.pytest_cache/
+.ruff_cache/
+experiments/runs/
+*.gguf

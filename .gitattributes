@@ -1,0 +1,10 @@
+# Keep source and configuration files consistent across Windows/Linux runs.
+*.py text eol=lf
+*.sh text eol=lf
+*.env text eol=lf
+*.md text eol=lf
+data/calibration/*.txt text eol=lf
+# Source whitespace is part of the tokenized WikiText excerpt.
+data/calibration/wikitext103_contiguous_128k.txt -whitespace
+# A unified diff prefixes blank context lines with one space.
+patches/*.patch text eol=lf -whitespace

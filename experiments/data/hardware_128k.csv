@@ -1,0 +1,9 @@
+model,gpu,method,context,repeats,status,peak_gib,prefill_tok_s,decode_tok_s
+9b,RTX 3090,full_kv,131072,3,ok,9.61,2392.05,72.81
+9b,RTX 3090,headwise,131072,3,ok,7.86,2807.17,80.23
+9b,RTX 5090,full_kv,131072,3,ok,9.87,5476.61,103.50
+9b,RTX 5090,headwise,131072,3,ok,8.12,5318.38,107.92
+27b,RTX 3090,full_kv,131072,3,oom,,,
+27b,RTX 3090,headwise,131072,3,ok,21.86,827.43,30.55
+27b,RTX 5090,full_kv,131072,3,ok,24.49,1744.30,48.80
+27b,RTX 5090,headwise,131072,3,ok,22.11,2159.46,46.55

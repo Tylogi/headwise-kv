@@ -1442,6 +1442,11 @@ std::string common_get_model_endpoint() {
 }
 
 common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
+    if (llama_kv_baseline_fixed_policy()) {
+        LOG_INF("%s: fixed physical KV baseline supports full reset only\n", __func__);
+        return COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+    }
+
     auto * mem = llama_get_memory(ctx);
     if (mem == nullptr) {
         return COMMON_CONTEXT_SEQ_RM_TYPE_NO;

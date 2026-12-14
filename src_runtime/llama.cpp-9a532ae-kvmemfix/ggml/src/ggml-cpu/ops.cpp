@@ -8270,6 +8270,8 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     float scale         = 1.0f;
     float max_bias      = 0.0f;
     float logit_softcap = 0.0f;
+    const int32_t attn_window = ggml_get_op_params_i32(dst, 4);
+    const bool windowed_mask = mask && mask->type == GGML_TYPE_I32;
 
     memcpy(&scale,         (float *) dst->op_params + 0, sizeof(float));
     memcpy(&max_bias,      (float *) dst->op_params + 1, sizeof(float));
@@ -8318,7 +8320,10 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
             memset(VKQ32, 0, DV*sizeof(float));
         }
 
-        const ggml_fp16_t * mp = mask ? (ggml_fp16_t *)((char *) mask->data + iq1*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
+        const ggml_fp16_t * mp = mask && !windowed_mask ?
+            (ggml_fp16_t *)((char *) mask->data + iq1*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
+        const int32_t * positions = windowed_mask ?
+            (const int32_t *)((const char *) mask->data + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
 
         // k indices
         const int ik3 = iq3 / rk3;
@@ -8336,7 +8341,11 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         // ref: https://arxiv.org/pdf/2112.05682.pdf
 
         for (int64_t ic = ic_start; ic < ic_end; ++ic) {
-            const float mv = mp ? slope*GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f;
+            const int32_t p0 = positions ? positions[ic] : 0;
+            const int32_t p1 = positions ? positions[nek1 + iq1] : 0;
+            const float mv = positions ?
+                ((p0 >= 0 && p0 <= p1 && p1 - p0 < attn_window) ? 0.0f : -INFINITY) :
+                (mp ? slope*GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f);
             if (mv == -INFINITY) {
                 continue;
             }
@@ -8915,7 +8924,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         const int64_t dr = (nr + nchunk - 1) / nchunk;
 
         static constexpr int64_t Q_TILE_SZ  = ggml_fa_tile_config::Q;
-        bool use_tiled = !use_ref &&
+        bool use_tiled = !use_ref && !(dst->src[3] && dst->src[3]->type == GGML_TYPE_I32) &&
                                (q->type == GGML_TYPE_F32 &&
                                 kv_is_f32_or_f16 &&
                                 k->type == v->type &&

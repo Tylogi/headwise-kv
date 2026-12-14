@@ -1,0 +1,30 @@
+{
+  "9b": {
+    "display_name": "Qwen3.5-9B Q4_K_M",
+    "sha256": "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8",
+    "size_bytes": 5680522464,
+    "repository": "unsloth/Qwen3.5-9B-GGUF",
+    "revision": "ae90f0d1c1be2b9250b0ef68265615f6fe3c777b"
+  },
+  "27b": {
+    "display_name": "Qwen3.6-27B-MTP Q4_K_M",
+    "sha256": "a7cbd3ecc0e3f9b333edee61ae66bc87ed713c5d49587a8355814722ed329e0f",
+    "size_bytes": 17106773120,
+    "repository": "unsloth/Qwen3.6-27B-MTP-GGUF",
+    "revision": "6d077077c4decbf3cb13812ae6dfe0558927af4e"
+  },
+  "35b": {
+    "display_name": "Qwen3.6-35B-A3B Q4_K_M",
+    "sha256": "b46fedd33e0bfb0cae308aa3c158d0a4b2c4a1d2185a1ed6f093cdaf39064772",
+    "size_bytes": 22285080192,
+    "repository": "bartowski/Qwen_Qwen3.6-35B-A3B-GGUF",
+    "revision": "fec39dcde71568adbcba6e49031e60c130ebd5c5"
+  },
+  "31b": {
+    "display_name": "Gemma4-31B-it Q4_K_M",
+    "sha256": "9fdf3dc8b0384830b4402d151388c140bd8eb2abf8d60588d8224231198254a1",
+    "size_bytes": 18323731456,
+    "repository": "unsloth/gemma-4-31B-it-GGUF",
+    "revision": "c0f860a733992c81bb4c210b979d0b6c3cbc88c9"
+  }
+}
